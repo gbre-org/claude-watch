@@ -1934,7 +1934,16 @@
       return;
     }
     if (!pane.ciLiveEl) pane.ciLiveEl = el('div', 'mt-ci-live');
-    pane.ciLiveEl.textContent = lines.join('\n');
+    // The block is raw build-log text: it carries the producer's SGR colour
+    // (a pytest progress row is a string of `ESC[32m.`), and `textContent`
+    // would drop the invisible ESC byte and print the rest as `[32m`. It goes
+    // through the same ansi.js renderer as every other log row.
+    pane.ciLiveEl.textContent = '';
+    lines.forEach((ln, i) => {
+      if (i) pane.ciLiveEl.appendChild(document.createTextNode('\n'));
+      setLineText(pane.ciLiveEl.appendChild(el('span', 'mt-ci-live-line')),
+        String(ln), lineCharLimit());
+    });
     pane.streamEl.appendChild(pane.ciLiveEl);   // (re)appending moves it last
     if (pane.autoscroll) pane.streamEl.scrollTop = pane.streamEl.scrollHeight;
   }
