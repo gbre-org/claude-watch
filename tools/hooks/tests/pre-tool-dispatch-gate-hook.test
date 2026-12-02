@@ -722,6 +722,78 @@ def test_malformed_host_config_falls_back_to_default():
         h.cleanup()
 
 
+def _write_fake_watcher_ctl(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    listing = [
+        {"name": "evw", "mode": "monitor", "enabled": True,
+         "monitor_cmd": "evw-wait --mode monitor"},
+        {"name": "off", "mode": "monitor", "enabled": False,
+         "monitor_cmd": "off-wait --mode monitor"},
+        {"name": "bg", "mode": "background", "enabled": True,
+         "monitor_cmd": ""},
+    ]
+    script = bin_dir / "watcher-ctl"
+    script.write_text(
+        "#!/bin/sh\n[ \"$1\" = list ] || exit 1\ncat <<'EOF'\n"
+        + json.dumps(listing) + "\nEOF\n"
+    )
+    script.chmod(0o755)
+
+
+def test_monitor_arm_exempt_but_arbitrary_monitor_counted():
+    """The Monitor call arming a configured monitor-mode watcher is exempt
+    (no increment, never denied); any other Monitor command still counts."""
+    h = Harness(threshold=3)
+    try:
+        bindir = Path(h.tmpdir.name) / "bin"
+        _write_fake_watcher_ctl(bindir)
+        env = {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        def mon(cmd):
+            return {"tool_name": "Monitor",
+                    "tool_input": {"command": cmd, "description": "d",
+                                   "persistent": True}}
+
+        for i in range(6):
+            rc, out, _ = h.run_hook(mon("evw-wait  --mode monitor 2>&1"), env)
+            check(_is_allow(out), f"monitor arm #{i + 1}: allow", f"out={out}")
+        check(h.read_state().get("count", 0) == 0,
+              "monitor arms did not increment counter",
+              f"state={h.read_state()}")
+        # Disabled watcher, arbitrary command, suffix-extended command: counted.
+        for cmd in ("off-wait --mode monitor", "sleep 9",
+                    "evw-wait --mode monitor; sleep 9"):
+            rc, out, _ = h.run_hook(mon(cmd), env)
+            check(_is_allow(out), f"non-arm Monitor {cmd!r}: allowed under threshold")
+        check(h.read_state().get("count") == 3,
+              "non-arm Monitor calls incremented counter",
+              f"state={h.read_state()}")
+        rc, out, _ = h.run_hook(mon("sleep 9"), env)
+        check(_is_deny(out), "arbitrary Monitor denied past threshold",
+              f"out={out}")
+        # Even at threshold, a real arm still passes.
+        rc, out, _ = h.run_hook(mon("evw-wait --mode monitor"), env)
+        check(_is_allow(out), "arm still allowed while gate is at threshold",
+              f"out={out}")
+        # Fail-closed: a failing watcher-ctl => arm is a normal counted call.
+        h2 = Harness(threshold=1)
+        try:
+            badbin = Path(h2.tmpdir.name) / "badbin"
+            badbin.mkdir()
+            bad = badbin / "watcher-ctl"
+            bad.write_text("#!/bin/sh\nexit 3\n")
+            bad.chmod(0o755)
+            env2 = {"PATH": f"{badbin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            h2.run_hook(NON_EXEMPT_BASH, env2)
+            rc, out, _ = h2.run_hook(mon("evw-wait --mode monitor"), env2)
+            check(_is_deny(out), "failing watcher-ctl: arm is not exempt (fail-closed)",
+                  f"out={out}")
+        finally:
+            h2.cleanup()
+    finally:
+        h.cleanup()
+
+
 def main() -> int:
     tests = [
         test_empty_state_allows,
@@ -752,6 +824,7 @@ def main() -> int:
         test_host_config_threshold_applies,
         test_env_threshold_beats_host_config,
         test_malformed_host_config_falls_back_to_default,
+        test_monitor_arm_exempt_but_arbitrary_monitor_counted,
     ]
     for t in tests:
         print(f"\n== {t.__name__} ==")

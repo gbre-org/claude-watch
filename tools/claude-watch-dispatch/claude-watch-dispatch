@@ -204,6 +204,10 @@ BAKED_BASH_EXEMPT_PATTERNS = [
 # exempt because the WHOLE POINT is to spawn an agent -- the hook
 # RESETS the counter on Agent.
 BAKED_EXEMPT_TOOLS = frozenset({"Read", "Agent"})
+# NOTE: the hook also exempts, conditionally, a Monitor call whose command
+# equals the monitor_cmd of an enabled monitor-mode watcher (the call that
+# arms a watcher after `watcher-ctl run`). That is argument-dependent, so it
+# is not a member of BAKED_EXEMPT_TOOLS; see _is_monitor_arm in the hook.
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +396,8 @@ def cmd_list_exempt(args: argparse.Namespace) -> int:
         }, indent=2))
         return 0
     print(f"baked-in exempt tools: {', '.join(sorted(BAKED_EXEMPT_TOOLS))}")
+    print("conditional exempt: Monitor calls arming a configured "
+          "monitor-mode watcher")
     print(f"baked-in Bash patterns ({len(BAKED_BASH_EXEMPT_PATTERNS)}):")
     for p in BAKED_BASH_EXEMPT_PATTERNS:
         print(f"  {p}")

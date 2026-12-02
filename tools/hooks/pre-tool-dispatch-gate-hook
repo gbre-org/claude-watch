@@ -87,6 +87,8 @@ import datetime as _dt
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -259,6 +261,73 @@ _BAKED_EXEMPT_TOOLS = frozenset({"Read", "Agent"})
 
 
 # ---------------------------------------------------------------------------
+# Monitor-arm exemption
+# ---------------------------------------------------------------------------
+#
+# `watcher-ctl run <name>` (Bash) is exempt above, but the Monitor-tool call
+# that ARMS a monitor-mode watcher (using the exact command `watcher-ctl run`
+# printed) is a separate tool call and would otherwise count toward the
+# threshold -- a restart that re-arms several watchers in a row trips the gate
+# on the very call that restores them. This mirrors the obligations gates'
+# `MonitorArm` tool_pattern (tools/obligations/obligations,
+# `_monitor_arm_matches`): exempt ONLY a Monitor call whose command equals,
+# after normalization, the monitor_cmd of an enabled `mode=monitor` watcher
+# as reported by `watcher-ctl list --json`. Any other Monitor command still
+# counts. FAIL-CLOSED: no CLI / non-zero / timeout / bad JSON => not exempt.
+
+_MONITOR_LIST_TIMEOUT_SECS = 3
+
+
+def _normalize_monitor_cmd(cmd):
+    """Whitespace runs collapsed, trailing `2>&1` redirects stripped."""
+    if not isinstance(cmd, str):
+        return None
+    norm = " ".join(cmd.split())
+    while norm.endswith("2>&1"):
+        norm = norm[: -len("2>&1")].rstrip()
+    return norm or None
+
+
+def _configured_monitor_cmds() -> set:
+    cli = shutil.which("watcher-ctl")
+    if not cli:
+        for cand in (os.path.expanduser("~/bin/watcher-ctl"),
+                     "/usr/local/bin/watcher-ctl"):
+            if os.path.exists(cand):
+                cli = cand
+                break
+    if not cli:
+        return set()
+    try:
+        proc = subprocess.run(
+            [cli, "list", "--json"], capture_output=True, text=True,
+            timeout=_MONITOR_LIST_TIMEOUT_SECS, check=False,
+        )
+        if proc.returncode != 0:
+            return set()
+        entries = json.loads(proc.stdout or "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set()
+    if not isinstance(entries, list):
+        return set()
+    out = set()
+    for e in entries:
+        if (isinstance(e, dict) and e.get("mode") == "monitor"
+                and e.get("enabled", False)):
+            norm = _normalize_monitor_cmd(e.get("monitor_cmd"))
+            if norm:
+                out.add(norm)
+    return out
+
+
+def _is_monitor_arm(tool_input: dict) -> bool:
+    cmd = _normalize_monitor_cmd(tool_input.get("command"))
+    if not cmd:
+        return False
+    return cmd in _configured_monitor_cmds()
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -427,6 +496,8 @@ def _is_exempt(tool_name: str, tool_input: dict,
         return True
     if tool_name == "Bash":
         return _is_bash_exempt(_bash_command_string(tool_input), compiled)
+    if tool_name == "Monitor":
+        return _is_monitor_arm(tool_input)
     return False
 
 
