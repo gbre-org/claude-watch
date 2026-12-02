@@ -69,6 +69,11 @@ not active until it is wired into settings. Steps:
    over the env var). Inspect with `claude-watch-dispatch status`.
 4. Exempt patterns: one regex per line in `/etc/claude-code/dispatch-exempt.txt`
    (optional; `claude-watch-dispatch list-exempt` shows the effective set).
+   A `Monitor` call whose command equals the `monitor_cmd` of an enabled
+   monitor-mode watcher (`watcher-ctl list --json`; the call that arms a
+   watcher after `watcher-ctl run`) is also exempt and does not count; any
+   other `Monitor` command still counts. Fail-closed if `watcher-ctl` is
+   missing or errors.
 5. Escape hatches: `CLAUDE_WATCH_DISPATCH_BYPASS=1` (allow + audit),
    `CLAUDE_WATCH_DISPATCH_ENABLED=0` (disable entirely), and
    `claude-watch-dispatch reset` to zero the counter. Spawning an Agent also
