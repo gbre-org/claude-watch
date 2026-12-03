@@ -2888,7 +2888,9 @@ def _recompute_group_heads(items):
     for it in items:
         by_group.setdefault(it.get("group_id"), []).append(it)
     for gid, members in by_group.items():
-        head = _group_head(items, gid)
+        # Pass only this group's members: _group_head filters by group_id
+        # anyway, and handing it the full list made this O(groups x items).
+        head = _group_head(members, gid)
         for m in members:
             m["group_head"] = (head is not None and m["id"] == head["id"])
 
@@ -5590,7 +5592,9 @@ def cmd_queue_groups(args):
     _queue_unlock_readonly(fh)
 
     by_group = {}
+    all_by_group = {}
     for it in items:
+        all_by_group.setdefault(it.get("group_id"), []).append(it)
         if it.get("status") not in ACTIVE_STATUSES or _is_ci_row(it):
             continue
         by_group.setdefault(it["group_id"], []).append(it)
@@ -5603,7 +5607,7 @@ def cmd_queue_groups(args):
         wedged = [m for m in members if m.get("status") == "wedged"]
         blocked = [m for m in members if m.get("status") == "blocked"]
         waiting = [m for m in members if m.get("status") == "waiting"]
-        head = _group_head(items, gid)
+        head = _group_head(all_by_group.get(gid, []), gid)
         out.append({
             "group_id": gid,
             "scope": gscope,
