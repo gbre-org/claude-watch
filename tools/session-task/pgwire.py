@@ -18,7 +18,7 @@ import os
 import secrets
 import socket
 import struct
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 class PgError(Exception):
@@ -51,6 +51,9 @@ def parse_dsn(dsn):
         "host": u.hostname or "127.0.0.1",
         "port": u.port or 5432,
         "database": (u.path or "/").lstrip("/") or (u.username or ""),
+        # Optional `?search_path=<schema>` (used by the test-suite to give
+        # every test its own schema in one throwaway database).
+        "search_path": parse_qs(u.query).get("search_path", [""])[0],
     }
 
 
@@ -64,7 +67,7 @@ class PgConnection:
         except OSError as exc:
             raise PgConnError(f"connect {p['host']}:{p['port']}: {exc}")
         self.sock.settimeout(30.0)
-        self._buf = b""
+        self._buf = bytearray()
         try:
             self._startup()
         except PgConnError:
@@ -76,12 +79,16 @@ class PgConnection:
 
     # -- framing ---------------------------------------------------------
     def _recv_exact(self, n):
-        while len(self._buf) < n:
-            chunk = self.sock.recv(65536)
+        # bytearray + in-place append: `bytes += chunk` re-copied the whole
+        # buffer per recv, which made a 15 MB result quadratic (~0.7 s).
+        buf = self._buf
+        while len(buf) < n:
+            chunk = self.sock.recv(max(65536, min(n - len(buf), 4 << 20)))
             if not chunk:
                 raise PgConnError("connection closed by server")
-            self._buf += chunk
-        out, self._buf = self._buf[:n], self._buf[n:]
+            buf += chunk
+        out = bytes(buf[:n])
+        del buf[:n]
         return out
 
     def _read_msg(self):
@@ -104,9 +111,13 @@ class PgConnection:
     # -- startup / auth --------------------------------------------------
     def _startup(self):
         p = self.params
+        extra = b""
+        if p.get("search_path"):
+            extra = (b"search_path\x00" + p["search_path"].encode()
+                     + b"\x00")
         kv = (b"user\x00" + p["user"].encode() + b"\x00database\x00"
               + p["database"].encode() + b"\x00application_name\x00"
-              b"session-task\x00\x00")
+              b"session-task\x00" + extra + b"\x00")
         payload = struct.pack("!I", 196608) + kv
         self.sock.sendall(struct.pack("!I", len(payload) + 4) + payload)
         scram = None
