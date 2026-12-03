@@ -128,6 +128,52 @@ jobs:
         run: make test-self-login-tmux
         timeout-minutes: 5
 
+  # The session-task suite again, on the row-per-item Postgres queue backend
+  # (SESSION_TASK_TEST_BACKEND=postgres): every test runs against a real
+  # Postgres service in its own schema. The JSON-backend run lives in the
+  # container-shell-tests job below.
+  session-task-postgres-tests:
+    name: session-task tests (Postgres backend)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sessionq
+          POSTGRES_PASSWORD: sessionq-ci
+          POSTGRES_DB: session_queue_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sessionq"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SESSION_TASK_TEST_PG_DSN: postgresql://sessionq:sessionq-ci@127.0.0.1:5432/session_queue_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        timeout-minutes: 5
+
+      - name: Install session-task companion CLIs onto PATH
+        # Same set as the JSON-backend job: force-start / hook tests shell
+        # out to `session-task`, `obligations` and `claude-event` on PATH.
+        run: |
+          mkdir -p "$HOME/bin"
+          ln -sfn "$(pwd)/tools/session-task/session-task" "$HOME/bin/session-task"
+          ln -sfn "$(pwd)/tools/obligations/obligations" "$HOME/bin/obligations"
+          ln -sfn "$(pwd)/tools/claude-event/claude-event" "$HOME/bin/claude-event"
+          ln -sfn "$(pwd)/tools/claude-event/claude-event-tail" "$HOME/bin/claude-event-tail"
+
+      - name: Run session-task Python tests on the Postgres backend
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+          make test-session-task-pg
+        timeout-minutes: 15
+
   queue-minisite-tests:
     name: Queue-minisite Python tests
     runs-on: ubuntu-latest

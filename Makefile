@@ -155,6 +155,14 @@ test-live: ## Live e2e tests (spawn real Claude Code, ~1-2 min each; #[ignore] b
 test-session-task: ## session-task queue CLI pytest suite
 	uv run --python 3.11 --with pytest pytest tools/session-task/tests/ -v
 
+# The SAME suite on the Postgres queue backend (one schema per test inside a
+# THROWAWAY database; never the live queue DB). Needs
+# SESSION_TASK_TEST_PG_DSN=postgresql://user:pass@host:port/scratchdb; every
+# test skips cleanly when it is unset or unreachable.
+.PHONY: test-session-task-pg
+test-session-task-pg: ## session-task pytest suite on the Postgres backend
+	SESSION_TASK_TEST_BACKEND=postgres uv run --python 3.11 --with pytest pytest tools/session-task/tests/ -q
+
 # Run the obligations-init pytest suite (user-manifest idempotency).
 # Self-contained: runs the real obligations-init + obligations CLIs against
 # a tempdir HOME so the live ~/.config/claude/obligations.json is untouched.
