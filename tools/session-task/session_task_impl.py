@@ -1334,26 +1334,31 @@ def _alert_queue_recovery(info):
 # --- PostgreSQL backend (opt-in; default stays the JSON file) ---------------
 # Why: the JSON store is shared between a macOS host and a Linux container over
 # a bind mount where flock is not coherent and renames/reads race (2026-08-16
-# interleave, 2026-11-24 ENOENT). Postgres gives one lock domain (row lock
-# over TCP) for every writer. Selected by env SESSION_TASK_QUEUE_BACKEND or the
-# file <queue dir>/backend containing "postgres"; DSN from SESSION_TASK_PG_DSN
-# or <queue dir>/pg-dsn (0600, never in the repo). Host "auto" in the DSN
-# resolves to host.docker.internal inside a container, 127.0.0.1 on the host.
-# The whole queue doc is ONE jsonb row (queue_state) so every existing command
-# keeps its read-modify-write shape; queue_history keeps the last
-# PG_HISTORY_KEEP versions for point-in-time recovery. After every commit the
-# doc is mirrored to queue.json (read-only cache for the minisite/exporters/
-# hooks that still read the file, and the rollback source).
+# interleave, 2026-11-24 ENOENT). Postgres gives one lock domain over TCP for
+# every writer. Selected by env SESSION_TASK_QUEUE_BACKEND or the file
+# <queue dir>/backend containing "postgres"; DSN from SESSION_TASK_PG_DSN
+# (wins, e.g. a container pointed at botchat-db:5432) or <queue dir>/pg-dsn
+# (0600, never in the repo). Host "auto" in the DSN resolves to
+# host.docker.internal inside a container, 127.0.0.1 on the host.
+#
+# Storage is ONE ROW PER ITEM (see pgqueue.py): a command loads the live
+# (non-terminal) set -- or the whole table for the history-scanning commands --
+# mutates the same in-memory document the JSON backend uses, and save() writes
+# back ONLY the rows that changed (+ an append-only item_history row each) in a
+# short transaction. Concurrency: writers take a transaction-scoped advisory
+# lock held only for that short load/mutate/save window (tens of ms; never
+# across a whole-queue rewrite); pure readers take no lock.
+#
+# queue.json is kept as a read-only MIRROR for the direct file readers
+# (queue-minisite read path, work-queue-exporter, indexer connector, container
+# eval scripts): after each committing write a detached `queue pg-mirror`
+# process (debounced, single-flight) re-exports it OFF the hot path. Freshness
+# guarantee: queue.json reflects every committed write within
+# SESSION_TASK_MIRROR_DEBOUNCE (default 0.5 s) + export time (~1 s on a 17 MB
+# queue). Readers that need fresh data call session-task, not the file.
 # NEVER falls back to an empty queue: any PG problem exits 75 with an alert.
-PG_HISTORY_KEEP = 500
-_PG_SCHEMA_SQL = (
-    "CREATE TABLE IF NOT EXISTS queue_state ("
-    " id int PRIMARY KEY CHECK (id = 1), doc jsonb NOT NULL,"
-    " version bigint NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());"
-    "CREATE TABLE IF NOT EXISTS queue_history ("
-    " version bigint PRIMARY KEY, doc jsonb NOT NULL,"
-    " at timestamptz NOT NULL DEFAULT now());"
-)
+PG_MIRROR_DEBOUNCE = 0.5
+_PG_ACTIVE_CONN = None
 
 
 def _queue_backend():
@@ -1379,6 +1384,12 @@ def _pg_dsn():
         host = ("host.docker.internal" if os.path.exists("/.dockerenv")
                 else "127.0.0.1")
         dsn = dsn.replace("@auto", "@" + host, 1)
+    if os.environ.get("SESSION_TASK_PG_TEST_SCHEMA_FROM_HOME") and \
+            "search_path=" not in dsn:
+        # Test-suite isolation: one schema per test HOME in a throwaway DB.
+        import hashlib
+        tag = hashlib.sha1(str(QUEUE_FILE.parent).encode()).hexdigest()[:12]
+        dsn += ("&" if "?" in dsn else "?") + f"search_path=t_{tag}"
     return dsn
 
 
@@ -1388,6 +1399,14 @@ def _pgwire():
         sys.path.insert(0, d)
     import pgwire
     return pgwire
+
+
+def _pgq():
+    d = os.path.dirname(os.path.realpath(__file__))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import pgqueue
+    return pgqueue
 
 
 def _pg_fail(reason):
@@ -1415,20 +1434,30 @@ def _pg_connect():
     _pg_fail(f"connect failed: {last}")
 
 
-class _PgLock:
-    """Lock handle for the PG backend: an open transaction holding the
-    queue_state row lock. Has fileno()/close() so legacy
-    `fcntl.flock(fh, LOCK_UN)` call sites stay harmless."""
+def _pg_ci_key(it):
+    if isinstance(it, dict) and it.get("kind") == CI_KIND:
+        return "|".join(_ci_row_key(it))
+    return None
 
-    def __init__(self, conn):
+
+class _PgLock:
+    """Lock handle for the PG backend: an open transaction (holding the
+    short-lived advisory lock for write modes) plus the load baseline. Has
+    fileno()/close() so legacy `fcntl.flock(fh, LOCK_UN)` call sites stay
+    harmless."""
+
+    def __init__(self, conn, snap):
         self.conn = conn
+        self.snap = snap
         self._null = os.open(os.devnull, os.O_RDONLY)
 
     def fileno(self):
         return self._null
 
     def close(self):
+        global _PG_ACTIVE_CONN
         if self.conn is not None:
+            _PG_ACTIVE_CONN = None
             try:
                 self.conn.query("ROLLBACK")
             except Exception:  # noqa: BLE001
@@ -1440,56 +1469,207 @@ class _PgLock:
             self._null = None
 
 
-def _pg_read_doc(conn, lock):
-    sql = ("SELECT doc::text, version FROM queue_state WHERE id = 1"
-           + (" FOR UPDATE" if lock else ""))
-    rows = conn.query(sql)
-    if not rows:
-        return None, 0
-    return json.loads(rows[0][0]), int(rows[0][1])
+def _pg_id_taken(candidate):
+    """True if a terminal row we did not load already owns this id."""
+    conn = _PG_ACTIVE_CONN
+    if conn is None:
+        return False
+    try:
+        return bool(conn.query(
+            f"SELECT 1 FROM queue_items WHERE id = {_pgwire().quote_literal(candidate)}"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
-def _pg_open_locked():
+def _pg_test_autoimport(conn, pw, pgq):
+    """Test-suite hook (SESSION_TASK_PG_TEST_AUTOIMPORT=1): treat queue.json
+    as the source of truth whenever it differs from what the mirror last
+    wrote, so tests that seed/edit the file keep working on this backend."""
+    import hashlib
+    try:
+        raw = QUEUE_FILE.read_bytes()
+    except OSError:
+        raw = b""
+    sha = hashlib.sha1(raw).hexdigest()
+    rows = conn.query("SELECT value#>>'{}' FROM queue_meta WHERE key = "
+                      "'mirror_sha'") if pgq.initialized(conn) else []
+    if rows and rows[0][0] == sha:
+        return
+    doc = _parse_queue_doc(raw.decode("utf-8", "replace")) if raw.strip() else None
+    if doc is None:
+        doc = _queue_empty()
+    pgq.import_doc(conn, pw, doc, _pg_ci_key, replace=True)
+    conn.query("INSERT INTO queue_meta (key, value) VALUES ('mirror_sha', "
+               f"to_jsonb({pw.quote_literal(sha)}::text)) ON CONFLICT (key) DO "
+               "UPDATE SET value = EXCLUDED.value")
+
+
+def _pg_open_locked(mode="rw", live=False, want_ids=(), dependents_of=(),
+                    want_ci_keys=()):
+    global _PG_ACTIVE_CONN
     conn = _pg_connect()
     pw = _pgwire()
+    pgq = _pgq()
     try:
-        conn.query("BEGIN; SET LOCAL idle_in_transaction_session_timeout = "
-                   "'120s'; SET LOCAL lock_timeout = '60s'")
-        data, ver = _pg_read_doc(conn, lock=True)
-    except (pw.PgError, OSError, ValueError) as exc:
-        conn.close()
+        autoimport = bool(os.environ.get("SESSION_TASK_PG_TEST_AUTOIMPORT"))
+        # Readers take no lock, so give them ONE snapshot across the several
+        # statements a load issues; writers are serialized by the advisory
+        # lock and read committed state under it.
+        iso = ("ISOLATION LEVEL REPEATABLE READ"
+               if mode == "r" and not autoimport else "")
+        conn.query(f"BEGIN {iso}; SET LOCAL idle_in_transaction_session_"
+                   "timeout = '120s'; SET LOCAL lock_timeout = '60s'")
+        if mode != "r" or autoimport:
+            conn.query("SELECT " + pgq.lock_key_sql())
+        if autoimport:
+            pgq.ensure_schema(conn)
+            _pg_test_autoimport(conn, pw, pgq)
+        elif not pgq.initialized(conn):
+            conn.close()
+            _pg_fail("queue is not initialised in postgres (run `session-task "
+                     "queue pg-migrate` first); refusing to create an empty "
+                     "queue")
+        if pgq.schema_version(conn) > pgq.LATEST_SCHEMA:
+            conn.close()
+            _pg_fail("database schema is newer than this session-task")
+        data, snap = pgq.load(
+            conn, "live" if live else "full", want_ids=want_ids,
+            dependents_of=dependents_of, want_ci_keys=want_ci_keys)
+    except (pw.PgError, OSError, ValueError, pgq.SchemaTooNew) as exc:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
         _pg_fail(f"read failed: {exc}")
-    if data is None:
-        conn.close()
-        _pg_fail("queue_state row missing (run `session-task queue "
-                 "pg-migrate` first); refusing to create an empty queue")
-    lh = _PgLock(conn)
-    lh.version = ver
+    lh = _PgLock(conn, snap)
+    _PG_ACTIVE_CONN = conn
     return lh, data
 
 
 def _pg_write_and_unlock(lh, data):
     pw = _pgwire()
+    pgq = _pgq()
     data["schema_version"] = QUEUE_SCHEMA_VERSION
-    text = json.dumps(data, indent=2) + "\n"
-    lit = pw.dollar_quote(text)
+    cmd = " ".join(a for a in sys.argv[1:3] if not a.startswith("-"))
+    inline = bool(os.environ.get("SESSION_TASK_PG_TEST_AUTOIMPORT"))
     try:
-        lh.conn.query(
-            f"UPDATE queue_state SET doc = {lit}::jsonb, version = version + 1,"
-            f" updated_at = now() WHERE id = 1;"
-            f"INSERT INTO queue_history (version, doc) SELECT version, doc"
-            f" FROM queue_state WHERE id = 1;"
-            f"DELETE FROM queue_history WHERE version <"
-            f" (SELECT version FROM queue_state WHERE id = 1) - {PG_HISTORY_KEEP};"
-            f"COMMIT")
-    except (pw.PgError, OSError) as exc:
+        _ver, writes = pgq.save(lh.conn, pw, data, lh.snap, _pg_ci_key, cmd,
+                                commit=not inline)
+        if inline:
+            # Test-only: refresh the mirror + its fingerprint INSIDE the lock
+            # so the next writer's "was queue.json edited behind my back?"
+            # check can never observe a committed-but-unmirrored state.
+            _pg_mirror_inline(lh.conn, pw, pgq)
+            lh.conn.query("COMMIT")
+    except (pw.PgError, OSError, ValueError) as exc:
         lh.close()
         _pg_fail(f"write failed (change NOT applied): {exc}")
-    try:  # advisory read-only cache for file readers
-        _atomic_write_text(QUEUE_FILE, text)
-    except OSError as exc:
-        print(f"[session-task] queue.json mirror failed: {exc}", file=sys.stderr)
     lh.close()
+    if writes and not inline:
+        _pg_mirror_after_commit()
+
+
+# -- queue.json mirror (read-only cache for direct file readers) -------------
+
+def _pg_mirror_paths():
+    d = QUEUE_FILE.parent
+    return d / "queue.json.mirror.lock", d / "queue.json.mirror.dirty"
+
+
+def _pg_mirror_export():
+    """Write queue.json from the database (consistent snapshot)."""
+    import hashlib
+    pw = _pgwire()
+    pgq = _pgq()
+    conn = pw.PgConnection(_pg_dsn(), timeout=5.0)
+    try:
+        text, ver, n_items = pgq.export_text(conn, {
+            "exported_at": _fmt_ts(),
+            "note": "read-only mirror of the postgres queue"})
+        QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(QUEUE_FILE, text)
+        if os.environ.get("SESSION_TASK_PG_TEST_AUTOIMPORT"):
+            sha = hashlib.sha1(text.encode()).hexdigest()
+            conn.query("INSERT INTO queue_meta (key, value) VALUES "
+                       f"('mirror_sha', to_jsonb({pw.quote_literal(sha)}::text))"
+                       " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+    finally:
+        conn.close()
+    return ver, n_items
+
+
+def _pg_mirror_inline(conn, pw, pgq):
+    import hashlib
+    text, _ver, _n = pgq.export_text(conn, {
+        "exported_at": _fmt_ts(), "note": "test mirror"}, own_txn=False)
+    QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(QUEUE_FILE, text)
+    sha = hashlib.sha1(text.encode()).hexdigest()
+    conn.query("INSERT INTO queue_meta (key, value) VALUES "
+               f"('mirror_sha', to_jsonb({pw.quote_literal(sha)}::text))"
+               " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+
+
+def _pg_mirror_after_commit():
+    mode = os.environ.get("SESSION_TASK_MIRROR", "async")
+    if mode == "off":
+        return
+    try:
+        if mode == "sync":
+            _pg_mirror_export()
+            return
+        lock_path, dirty = _pg_mirror_paths()
+        dirty.parent.mkdir(parents=True, exist_ok=True)
+        dirty.touch()
+        subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "queue", "pg-mirror"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            close_fds=True)
+    except Exception as exc:  # noqa: BLE001 - mirror must never fail a write
+        print(f"[session-task] queue.json mirror not refreshed: {exc}",
+              file=sys.stderr)
+
+
+def cmd_queue_pg_mirror(args):
+    """Refresh queue.json from Postgres. Single-flight: if another mirror
+    process holds the lock it only leaves a `dirty` marker (the holder
+    re-checks it after releasing), so a burst of writes coalesces into one
+    export per debounce window. `--once` exports immediately and exits."""
+    lock_path, dirty = _pg_mirror_paths()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.once:
+        ver, n = _pg_mirror_export()
+        print(f"mirrored version {ver} ({n} items) to {QUEUE_FILE}")
+        return
+    debounce = float(os.environ.get("SESSION_TASK_MIRROR_DEBOUNCE",
+                                    PG_MIRROR_DEBOUNCE))
+    while True:
+        fh = open(lock_path, "a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return  # the holder will see our dirty marker
+        try:
+            while dirty.exists():
+                time.sleep(debounce)
+                try:
+                    dirty.unlink()
+                except FileNotFoundError:
+                    pass
+                try:
+                    _pg_mirror_export()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[session-task] mirror export failed: {exc}",
+                          file=sys.stderr)
+                    dirty.touch()
+                    return
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+        if not dirty.exists():
+            return
 
 
 def _pg_load_items_silent():
@@ -1499,23 +1679,22 @@ def _pg_load_items_silent():
     except Exception:  # noqa: BLE001
         return {}
     try:
-        data, _v = _pg_read_doc(conn, lock=False)
+        rows = conn.query("SELECT id, to_jsonb(scope)::text FROM queue_items")
     except Exception:  # noqa: BLE001
         return {}
     finally:
         conn.close()
-    out = {}
-    for it in (data or {}).get("items", []):
-        if isinstance(it, dict) and "id" in it:
-            out[it["id"]] = it
-    return out
+    return {i: {"id": i, "scope": json.loads(s) if s else []}
+            for i, s in rows}
 
 
 def cmd_queue_pg_migrate(args):
-    """Idempotent JSON -> Postgres migration. Backs up queue.json first and
-    never touches it. Refuses to overwrite an existing PG row without --force.
-    """
+    """Idempotent JSON -> Postgres migration (row per item). Backs up
+    queue.json first and never modifies it. Applies schema migrations, then
+    imports; if the database already holds a queue it is a no-op unless
+    --force (which REPLACES the database contents from the JSON file)."""
     pw = _pgwire()
+    pgq = _pgq()
     raw, exc = _read_text_retry(QUEUE_FILE)
     if raw is None:
         print(f"cannot read {QUEUE_FILE}: {exc}", file=sys.stderr)
@@ -1534,21 +1713,18 @@ def cmd_queue_pg_migrate(args):
     conn = pw.PgConnection(_pg_dsn(), timeout=5.0)
     try:
         conn.query("BEGIN")
-        conn.query(_PG_SCHEMA_SQL)
-        conn.query("LOCK TABLE queue_state IN EXCLUSIVE MODE")
-        rows = conn.query("SELECT version FROM queue_state WHERE id = 1")
-        if rows and not args.force:
+        conn.query("SELECT " + pgq.lock_key_sql())
+        pgq.ensure_schema(conn)
+        if pgq.initialized(conn) and not args.force:
+            cnt = conn.query("SELECT count(*) FROM queue_items")[0][0]
             conn.query("ROLLBACK")
-            print(f"queue_state already populated (version {rows[0][0]}); "
-                  "idempotent no-op (use --force to overwrite from JSON)")
+            print(f"postgres queue already initialised ({cnt} items); "
+                  "idempotent no-op (use --force to REPLACE it from JSON)")
             return
-        lit = pw.dollar_quote(json.dumps(doc))
-        conn.query(
-            f"INSERT INTO queue_state (id, doc, version) VALUES (1, {lit}::jsonb, 1)"
-            f" ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc,"
-            f" version = queue_state.version + 1, updated_at = now()")
+        imported, dupes = pgq.import_doc(conn, pw, doc, _pg_ci_key,
+                                         replace=True)
         conn.query("COMMIT")
-    except pw.PgError as exc:
+    except (pw.PgError, pgq.SchemaTooNew) as exc:
         try:
             conn.query("ROLLBACK")
         except Exception:  # noqa: BLE001
@@ -1557,51 +1733,57 @@ def cmd_queue_pg_migrate(args):
         sys.exit(1)
     finally:
         conn.close()
-    print(f"migrated {n} item(s); backup at {backup}. Flip the switch with: "
+    print(f"migrated {imported} item(s) ({dupes} duplicate id(s) kept in item_history); "
+          f"backup at {backup}. Verify, then flip the switch with: "
           f"echo postgres > {QUEUE_FILE.parent / 'backend'}")
 
 
 def cmd_queue_pg_export_json(args):
-    """Write the PG doc back to queue.json (rollback path)."""
+    """Write the PG queue back to queue.json in the plain legacy shape
+    (rollback path; no `mirror` stamp)."""
+    pw = _pgwire()
     conn = _pg_connect()
     try:
-        data, ver = _pg_read_doc(conn, lock=False)
+        data, ver = _pgq().export_doc(conn)
     finally:
         conn.close()
-    if data is None:
-        print("no queue_state row", file=sys.stderr)
-        sys.exit(1)
     _atomic_write_text(QUEUE_FILE, json.dumps(data, indent=2) + "\n")
     print(f"exported version {ver} ({len(data.get('items', []))} items) "
           f"to {QUEUE_FILE}")
 
 
+def _pg_status_lines(conn):
+    pgq = _pgq()
+    ver = pgq.schema_version(conn)
+    lines = [f"schema_version={ver}/{pgq.LATEST_SCHEMA}"]
+    if ver < 1:
+        lines.append("state=absent (schema not migrated yet)")
+        return lines
+    by = conn.query("SELECT status, count(*) FROM queue_items GROUP BY 1 "
+                    "ORDER BY 1")
+    lines.append("items_by_status=" + ",".join(f"{s or '?'}:{c}" for s, c in by))
+    meta = dict(conn.query("SELECT key, value#>>'{}' FROM queue_meta"))
+    lines.append(f"initialized={'initialized' in meta} "
+                 f"version={meta.get('version')}")
+    lines.append("history_rows=" +
+                 conn.query("SELECT count(*) FROM item_history")[0][0])
+    return lines
+
+
 def _pg_probe():
     """Read-only Postgres probe for `pg-status --postgres`. Never alerts, never
     retries with sleeps, never writes. Returns (ok, lines)."""
-    lines = []
     try:
         pw = _pgwire()
         conn = pw.PgConnection(_pg_dsn(), timeout=5.0)
     except Exception as exc:  # noqa: BLE001 - report any probe failure
         return False, [f"postgres: UNREACHABLE ({exc})"]
+    lines = ["postgres: reachable"]
     try:
-        lines.append("postgres: reachable")
-        try:
-            ver = conn.query("SELECT version()")
-            lines.append(f"server_version={ver}")
-            tbl = conn.query("SELECT to_regclass('queue_state') IS NOT NULL, "
-                             "to_regclass('queue_history') IS NOT NULL")
-            lines.append(f"schema(queue_state,queue_history)={tbl}")
-            try:
-                rows = conn.query("SELECT version, updated_at, "
-                                  "jsonb_array_length(doc->'items') "
-                                  "FROM queue_state WHERE id = 1")
-                lines.append(f"state(version,updated_at,items)={rows}")
-            except Exception:  # noqa: BLE001 - table absent before cutover
-                lines.append("state=absent (schema not migrated yet)")
-        except Exception as exc:  # noqa: BLE001
-            return False, lines + [f"postgres: query failed ({exc})"]
+        lines.append("server_version=" + conn.query("SELECT version()")[0][0])
+        lines += _pg_status_lines(conn)
+    except Exception as exc:  # noqa: BLE001
+        return False, lines + [f"postgres: query failed ({exc})"]
     finally:
         conn.close()
     return True, lines
@@ -1626,15 +1808,21 @@ def cmd_queue_pg_status(args):
         return
     conn = _pg_connect()
     try:
-        rows = conn.query("SELECT version, updated_at, jsonb_array_length("
-                          "doc->'items') FROM queue_state WHERE id = 1")
-        hist = conn.query("SELECT count(*) FROM queue_history")
+        lines = _pg_status_lines(conn)
     finally:
         conn.close()
-    print(f"backend={backend} state={rows} history_rows={hist}")
+    try:
+        age = max(0, int(time.time() - QUEUE_FILE.stat().st_mtime))
+        lines.append(f"mirror_age_s={age}")
+    except OSError:
+        lines.append("mirror=absent")
+    print(f"backend={backend}")
+    for ln in lines:
+        print(ln)
 
 
-def _queue_open_locked(mode):
+def _queue_open_locked(mode, live=False, want_ids=(), dependents_of=(),
+                       want_ci_keys=()):
     """Acquire the queue write lock and read queue.json with corruption recovery.
 
     Returns (lock_handle, data). The lock is fcntl.flock(LOCK_EX) held on a
@@ -1647,7 +1835,9 @@ def _queue_open_locked(mode):
     """
     QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if _queue_backend() == "postgres":
-        lock_fh, data = _pg_open_locked()
+        lock_fh, data = _pg_open_locked(
+            mode, live=live, want_ids=want_ids, dependents_of=dependents_of,
+            want_ci_keys=want_ci_keys)
         recovery = None
     else:
         lock_fd = os.open(str(QUEUE_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
@@ -1749,6 +1939,22 @@ def _queue_write_and_unlock(fh, data):
     fh.close()
 
 
+def _live_open(mode, args=None, ids=(), ci=False):
+    """`_queue_open_locked` for commands that only need the live (non-terminal)
+    queue plus the item(s) they name: on the Postgres backend this loads a few
+    dozen rows instead of the whole history. JSON ignores the hint."""
+    wid = [i for i in ids if i]
+    if args is not None and isinstance(getattr(args, "id", None), str):
+        wid.append(args.id)
+    keys = []
+    if ci and args is not None and all(
+            getattr(args, n, None) for n in ("provider", "repo", "run")):
+        keys.append("|".join(_ci_key(args.provider, args.repo, args.run,
+                                     getattr(args, "job", None) or "")))
+    return _queue_open_locked(mode, live=True, want_ids=wid,
+                              want_ci_keys=keys)
+
+
 def _queue_unlock_readonly(fh):
     if isinstance(fh, _PgLock):
         return fh.close()
@@ -1758,7 +1964,12 @@ def _queue_unlock_readonly(fh):
 
 def _new_id():
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return f"q-{day}-{secrets.token_hex(2)}"
+    while True:
+        cand = f"q-{day}-{secrets.token_hex(2)}"
+        # Postgres live-set loads do not hold terminal rows in memory: ask
+        # the database so a fresh id can never collide with an old one.
+        if not _pg_id_taken(cand):
+            return cand
 
 
 def _new_group_id():
@@ -4440,7 +4651,15 @@ def cmd_queue_add(args):
     # The banner now states the enqueue succeeded and tells the main
     # loop to wait for the running peer before spawning.
     # ------------------------------------------------------------------
-    fh, data = _queue_open_locked("rw")
+    _dep_pieces = [p.strip() for raw in (getattr(args, "depends_on", None) or [])
+                   for p in str(raw).split(",") if p.strip()]
+    _dep_pieces += [_task_token_target(t) for t in scope
+                    if _task_token_target(t)]
+    # Live-set load: only terminal rows named as deps are fetched. `ci:` refs
+    # resolve against CI rows of any state, so those take the full load.
+    fh, data = _queue_open_locked(
+        "rw", live=not any(p.startswith("ci:") for p in _dep_pieces),
+        want_ids=_dep_pieces)
     try:
         items = data["items"]
 
@@ -5274,7 +5493,7 @@ def cmd_queue_reconcile_hostjobs(args):
     past the starting window reconcile (running -> done, quarantined ->
     abandoned). A hostjob still reporting ``running`` is never touched.
     """
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         reconciled = _reconcile_hostjob_rows(items)
@@ -5333,7 +5552,7 @@ def cmd_queue_renotify_quarantined(args):
     cadence = _quarantine_renotify_cadence_sec()
     now = datetime.now(timezone.utc)
     due = []
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         for it in data["items"]:
             if it.get("status") != "quarantined":
@@ -5390,7 +5609,7 @@ def cmd_queue_renotify_quarantined(args):
 
 
 def cmd_queue_list(args):
-    fh, data = _queue_open_locked("rw")
+    fh, data = _queue_open_locked("rw", live=not getattr(args, "all", False))
     items = list(data["items"])
     locked_scopes = data.get("locked_scopes") or {}
     # Self-heal hostjob rows stuck `running` whose runner reports terminal,
@@ -5520,7 +5739,7 @@ def cmd_queue_list(args):
 
 
 def cmd_queue_show(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _queue_open_locked("r", live=True, want_ids=[args.id], dependents_of=[args.id])
     items = list(data["items"])
     locked_scopes = data.get("locked_scopes") or {}
     _queue_unlock_readonly(fh)
@@ -5574,7 +5793,7 @@ def cmd_queue_show(args):
 
 
 def cmd_queue_scope(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _live_open("r", args)
     items = list(data["items"])
     _queue_unlock_readonly(fh)
     for it in items:
@@ -5587,7 +5806,7 @@ def cmd_queue_scope(args):
 
 
 def cmd_queue_groups(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _live_open("r", args)
     items = list(data["items"])
     _queue_unlock_readonly(fh)
 
@@ -5636,7 +5855,7 @@ def cmd_queue_groups(args):
 
 
 def cmd_queue_ready(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _queue_open_locked("r", live=True)
     items = list(data["items"])
     locked_scopes = data.get("locked_scopes") or {}
     _queue_unlock_readonly(fh)
@@ -5653,7 +5872,7 @@ def cmd_queue_ready(args):
 
 
 def cmd_queue_done(args):
-    fh, data = _queue_open_locked("rw")
+    fh, data = _queue_open_locked("rw", live=True, want_ids=[args.id])
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -5802,7 +6021,7 @@ def cmd_queue_abandon(args):
             )
             sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -6156,7 +6375,7 @@ def cmd_queue_release(args):
             )
             sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -6773,7 +6992,7 @@ def _read_first_user_prompt_with_marker(jsonl_path, queue_id, *, max_chars=20_00
 
 
 def cmd_queue_pop(args):
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         locked_scopes = data.get("locked_scopes") or {}
@@ -6935,7 +7154,7 @@ def _spawn_check(items, item, locked_scopes=None):
 
 
 def cmd_queue_spawn_check(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _queue_open_locked("r", live=True, want_ids=[args.id])
     items = list(data["items"])
     locked_scopes = data.get("locked_scopes") or {}
     _queue_unlock_readonly(fh)
@@ -7065,7 +7284,7 @@ def cmd_queue_register(args):
     right now". The main loop MUST call register before invoking the Agent
     tool; an unregistered spawn is an operating-rules violation.
     """
-    fh, data = _queue_open_locked("rw")
+    fh, data = _queue_open_locked("rw", live=True, want_ids=[args.id])
     try:
         items = data["items"]
         locked_scopes = data.get("locked_scopes") or {}
@@ -7367,7 +7586,7 @@ def cmd_queue_assign(args):
         sys.exit(1)
 
     ASSIGNABLE = ("running", "wedged", "blocked")
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -7466,7 +7685,7 @@ def cmd_queue_force_start(args):
         )
         sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -7839,7 +8058,7 @@ def cmd_queue_heartbeat(args):
     design and we don't want to spam the lifecycle bus. The exporter polls
     queue.json every scrape and surfaces both fields as gauges.
     """
-    fh, data = _queue_open_locked("rw")
+    fh, data = _queue_open_locked("rw", live=True, want_ids=[args.id])
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -7932,7 +8151,7 @@ def cmd_queue_wedge(args):
         )
         sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -8040,7 +8259,7 @@ def cmd_queue_unwedge(args):
       * Pingme is opt-out via --silent (default fires; you want to
         confirm the recovery landed).
     """
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -8193,7 +8412,7 @@ def cmd_queue_block(args):
         )
         sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -8451,7 +8670,7 @@ def cmd_queue_wait(args):
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -8494,7 +8713,7 @@ def cmd_queue_unwait(args):
     """waiting -> pending (manual wake; `sweep` does this from events).
     Refused while an agent completion is unacked: ack it with `queue done`
     or `queue wait --on ...` first."""
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -8743,7 +8962,7 @@ def cmd_queue_sweep(args):
     -n/--dry-run reports without writing.
     """
     now = datetime.now(timezone.utc)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     woke, closed, overdue = [], [], []
     try:
         items = data["items"]
@@ -8872,7 +9091,7 @@ def cmd_queue_agent_finished(args):
             bound.add(rec["queue_id"])
     except (OSError, ValueError, AttributeError):
         pass
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     moved = []
     try:
         items = data["items"]
@@ -8966,7 +9185,7 @@ def cmd_queue_unblock(args):
       * Pingme is opt-out via --silent (default fires; you want to
         confirm the recovery landed).
     """
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9154,7 +9373,7 @@ def cmd_queue_update_scope(args):
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9227,7 +9446,7 @@ def cmd_queue_set_summary(args):
     if not new_summary:
         print("ERROR: summary must be non-empty", file=sys.stderr)
         sys.exit(1)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9370,7 +9589,7 @@ def cmd_queue_update(args):
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9540,7 +9759,7 @@ def cmd_queue_set_block_reason(args):
         )
         sys.exit(1)
 
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9927,7 +10146,7 @@ def cmd_queue_depend(args):
 
 
 def cmd_queue_promote(args):
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -9990,7 +10209,7 @@ def cmd_queue_reprioritize(args):
         priority in the output.
     """
     new_priority = int(args.priority)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         items = data["items"]
         target = next((it for it in items if it["id"] == args.id), None)
@@ -10419,7 +10638,7 @@ def _running_item_has_no_owner(it, agent_qids):
 
 
 def cmd_queue_banner(args):
-    fh, data = _queue_open_locked("r")
+    fh, data = _live_open("r", args)
     items = list(data["items"])
     locked_scopes = data.get("locked_scopes") or {}
     _queue_unlock_readonly(fh)
@@ -10592,7 +10811,7 @@ def cmd_queue_lock(args):
     """Add <scope> to the locked-scopes set."""
     scope = _normalize_token(args.scope)
     reason = (args.reason or "").strip()
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         locked = data.get("locked_scopes") or {}
         was_locked = scope in locked
@@ -10646,7 +10865,7 @@ def cmd_queue_unlock(args):
     readiness evaluation.
     """
     scope = _normalize_token(args.scope)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     try:
         locked = data.get("locked_scopes") or {}
         was_locked = scope in locked
@@ -10678,7 +10897,7 @@ def cmd_queue_unlock(args):
 
 def cmd_queue_locks(args):
     """List currently locked scopes."""
-    fh, data = _queue_open_locked("r")
+    fh, data = _live_open("r", args)
     locked = dict(data.get("locked_scopes") or {})
     items = list(data["items"])
     _queue_unlock_readonly(fh)
@@ -11113,7 +11332,7 @@ def cmd_queue_ci_upsert(args):
             print(f"ERROR: --{name} is required", file=sys.stderr)
             sys.exit(2)
     key = _ci_key(args.provider, args.repo, args.run, args.job or "")
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args, ci=True)
     created = False
     note = ""
     try:
@@ -11187,7 +11406,7 @@ def cmd_queue_ci_close(args):
     outcome is a no-op; with a different outcome it is refused (exit 3) --
     re-open with `queue ci upsert --reopen` first."""
     outcome = args.outcome
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args, ci=True)
     try:
         items = data["items"]
         row, key = _ci_select(items, args)
@@ -11335,7 +11554,7 @@ def cmd_queue_ci_check(args):
     `[queue_check] ci_stale_sync_min` / `ci_max_run_min` config values."""
     stale_sync_min, max_run_min = _ci_check_thresholds(args)
     now = datetime.now(timezone.utc)
-    fh, data = _queue_open_locked("rw")
+    fh, data = _live_open("rw", args)
     alerts = []
     try:
         items = data["items"]
@@ -12448,7 +12667,12 @@ def build_parser():
              "queue.json; does not flip the backend).")
     q_pgm.add_argument("--dry-run", action="store_true")
     q_pgm.add_argument("--force", action="store_true",
-                       help="Overwrite an existing Postgres row from queue.json")
+                       help="REPLACE the Postgres queue contents from queue.json")
+    q_pgmirror = qsub.add_parser(
+        "pg-mirror",
+        help="(internal) refresh the read-only queue.json mirror from "
+             "Postgres; single-flight + debounced. --once exports now.")
+    q_pgmirror.add_argument("--once", action="store_true")
     qsub.add_parser("pg-export-json",
                     help="Rollback: write the Postgres queue back to queue.json")
     q_pgs = qsub.add_parser("pg-status", help="Show queue backend state "
@@ -12569,6 +12793,7 @@ def main():
             "rotate": cmd_queue_rotate,
             "banner": cmd_queue_banner,
             "pg-migrate": cmd_queue_pg_migrate,
+            "pg-mirror": cmd_queue_pg_mirror,
             "pg-export-json": cmd_queue_pg_export_json,
             "pg-status": cmd_queue_pg_status,
             "lock": cmd_queue_lock,

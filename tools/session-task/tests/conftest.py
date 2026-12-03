@@ -90,3 +90,93 @@ os.environ.setdefault("SESSION_TASK_READ_RETRY_SLEEP", "0.001")
 os.environ.pop("CLAUDE_EVENT_QUEUE", None)
 os.environ.pop("CRON_EVENT_QUEUE", None)
 os.environ.setdefault("CLAUDE_AGENTS_STATE_FALLBACK_BIN", "")
+
+
+# ---------------------------------------------------------------------------
+# Backend parameterization (JSON vs Postgres)
+#
+#   SESSION_TASK_TEST_BACKEND=json      (default) the whole suite on queue.json
+#   SESSION_TASK_TEST_BACKEND=postgres  the SAME suite on the row-per-item
+#                                       Postgres backend; needs a THROWAWAY
+#                                       database in SESSION_TASK_TEST_PG_DSN
+#                                       (never the live queue DB).  Skipped
+#                                       cleanly when no DB is configured or
+#                                       reachable.
+#
+# In postgres mode every subprocess the tests spawn inherits: the postgres
+# backend, one schema per test HOME (isolation inside one database), a
+# SYNCHRONOUS queue.json mirror (tests that read queue.json directly see the
+# committed state), and the test-only "autoimport" hook, which treats
+# queue.json as the source of truth whenever the test seeded/edited it behind
+# the tool's back.  Tests that exercise JSON-file-only machinery (corruption
+# recovery, .bak / rolling snapshots, flock) are skipped in this mode.
+# ---------------------------------------------------------------------------
+import sys  # noqa: E402
+
+import pytest  # noqa: E402
+
+TEST_BACKEND = os.environ.get("SESSION_TASK_TEST_BACKEND", "json").lower()
+PG_TEST_DSN = os.environ.get("SESSION_TASK_TEST_PG_DSN", "")
+
+# Files whose subject IS the JSON file store.
+JSON_ONLY_FILES = {
+    "test_queue_corruption_recovery.py",
+}
+
+_TOOL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _pg_reachable():
+    if not PG_TEST_DSN:
+        return False
+    sys.path.insert(0, _TOOL_DIR)
+    try:
+        import pgwire
+        pgwire.PgConnection(PG_TEST_DSN, timeout=3.0).close()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+if TEST_BACKEND in ("postgres", "pg"):
+    os.environ.update({
+        "SESSION_TASK_QUEUE_BACKEND": "postgres",
+        "SESSION_TASK_PG_DSN": PG_TEST_DSN,
+        "SESSION_TASK_PG_TEST_SCHEMA_FROM_HOME": "1",
+        "SESSION_TASK_PG_TEST_AUTOIMPORT": "1",
+        "SESSION_TASK_MIRROR": "sync",
+    })
+
+
+def pytest_collection_modifyitems(config, items):
+    if TEST_BACKEND not in ("postgres", "pg"):
+        return
+    if not _pg_reachable():
+        skip = pytest.mark.skip(
+            reason="postgres backend run: SESSION_TASK_TEST_PG_DSN unset or "
+                   "unreachable")
+        for it in items:
+            it.add_marker(skip)
+        return
+    skip_json = pytest.mark.skip(reason="exercises JSON-file-only machinery")
+    for it in items:
+        if os.path.basename(str(it.fspath)) in JSON_ONLY_FILES:
+            it.add_marker(skip_json)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _pg_test_schemas_cleanup():
+    """Drop the per-test schemas left in the throwaway DB."""
+    yield
+    if TEST_BACKEND not in ("postgres", "pg") or not PG_TEST_DSN:
+        return
+    try:
+        sys.path.insert(0, _TOOL_DIR)
+        import pgwire
+        c = pgwire.PgConnection(PG_TEST_DSN, timeout=5.0)
+        for (name,) in c.query("SELECT nspname FROM pg_namespace "
+                               "WHERE nspname LIKE 't\\_%'"):
+            c.query(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
+        c.close()
+    except Exception:  # noqa: BLE001
+        pass

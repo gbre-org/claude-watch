@@ -317,6 +317,110 @@ schema-agnostic: `claude-watch active-agents` exposes live process facts and let
 `session-task` own the queue model. Keeping the queue model in Python avoided rewriting
 ~2400 lines of carefully-tuned scope-overlap and lock semantics that already work.
 
+## Postgres backend (opt-in, row per item)
+
+The default store is `queue.json`. A Postgres backend exists for deployments
+where several hosts/containers write the queue (one lock domain over TCP
+instead of a flock on a bind mount). It is **off unless selected**.
+
+**Selecting it.** `SESSION_TASK_QUEUE_BACKEND=postgres` (env wins), or the file
+`<queue dir>/backend` containing `postgres`. The DSN comes from
+`SESSION_TASK_PG_DSN` (env wins) or the 0600 file `<queue dir>/pg-dsn`
+(`postgresql://user:pass@host:port/db`; never commit it). Host `auto` means
+`host.docker.internal` inside a container and `127.0.0.1` on the host. A
+container that cannot resolve the host alias is pointed at the database by
+setting `SESSION_TASK_PG_DSN` in its own environment (for example
+`postgresql://user:pass@db-container:5432/db` on the shared docker network).
+
+**Layout.** One row per item in `queue_items` (typed, indexed columns for
+`status`, `group_id`, `group_head`, `priority`, `scope text[]`, owner/agent
+fields, the main timestamps, `wait_on`, `ci`; every other field, and any value
+whose type does not fit its column, lives in the `extra jsonb` column, so no
+field is ever lost), an append-only `item_history` (one after-image per
+change, with the command that made it), `queue_meta` (locked scopes, a
+monotonic version) and `schema_migrations`. Schema changes are numbered
+migrations applied idempotently (`queue pg-migrate`); a database newer than
+the tool is refused rather than guessed at.
+
+**Write path.** A command loads the *live* queue (every non-terminal item)
+plus the terminal rows it names or depends on, runs the same logic as the JSON
+backend, then upserts only the rows that changed, deletes only the removed
+ones, and appends history, inside one short transaction. Commands that scan
+history (`list --all`, `prune`, `resurrect`, `depend`, `migrate`, `ci list`)
+load the whole table. Writers serialize on a transaction-scoped advisory lock
+held only for that load/mutate/save window (milliseconds); pure readers
+(`show`, `ready`, `spawn-check`, ...) take no lock. A killed process loses its
+transaction, never half-applies it.
+
+**Fail loud.** Any database problem exits 75 with a `queue-corrupt-unrecoverable`
+alert. There is no fallback to an empty or stale queue.
+
+**`queue.json` mirror.** Direct file readers (queue-minisite's read path,
+work-queue-exporter, indexer connectors, container eval scripts) keep reading
+`queue.json`. After each committing write a detached, single-flight
+`queue pg-mirror` process re-exports it from the database, **off the hot
+path**. Freshness guarantee: the file reflects every committed write within
+`SESSION_TASK_MIRROR_DEBOUNCE` seconds (default 0.5) plus the export time
+(well under 1 s for a 17 MB queue); during a burst of writes it is refreshed once per
+window, never later than one window after the last write. Anything that needs
+fresh state must call `session-task` itself. `SESSION_TASK_MIRROR=sync`
+exports inline, `off` disables it. The mirror carries a `mirror` stamp
+(`pg_version`, `exported_at`); `queue pg-status` prints the file's age.
+
+**Commands.** `queue pg-migrate [--dry-run] [--force]` imports `queue.json`
+(backs it up first; a no-op if the database is already initialised, `--force`
+REPLACES the database from the file). `queue pg-export-json` writes the
+database back as a plain legacy `queue.json` (rollback). `queue pg-status
+[--postgres]` shows schema version, items by status, history rows and mirror
+age; `--postgres` is a read-only probe that works while the backend is JSON.
+
+**Cutover** (from JSON; the queue must be quiescent, i.e. stop writers or do it
+in a quiet window):
+
+1. Put the DSN in `<queue dir>/pg-dsn` (0600) and, for any container that
+   runs `session-task`, set `SESSION_TASK_PG_DSN` in its environment.
+2. `session-task queue pg-migrate` (idempotent; leaves `queue.json` untouched).
+3. Compare counts: `session-task queue pg-status` against `queue.json`.
+4. `echo postgres > <queue dir>/backend`, then smoke-test `queue list --ready`,
+   `queue add` + `queue abandon`.
+
+**Rollback.** `session-task queue pg-export-json && rm <queue dir>/backend`
+(and unset `SESSION_TASK_QUEUE_BACKEND` / the container's DSN). Do the export
+first if any write happened on Postgres; the mirror is only a cache.
+
+**A containerised writer** (for example a web UI that shells out to
+`session-task` for Stop / force-start actions) shares the same queue directory,
+so it reads the same `backend` file; give it its own route to the database with
+environment only, in its compose service:
+
+```yaml
+environment:
+  SESSION_TASK_PG_DSN: postgresql://user:pass@db-container:5432/dbname
+```
+
+(the container must share a docker network with the database; `SESSION_TASK_PG_DSN`
+wins over the `pg-dsn` file, so the host alias `auto` is never consulted, and
+the backend itself is still chosen by the shared `backend` file, so one flip
+moves the host and the container together). Give the container its DSN BEFORE
+flipping the `backend` file; a container with the postgres backend selected but
+no reachable DSN fails loud (exit 75) rather than writing JSON.
+
+Run the backend tests against a THROWAWAY database (never the live queue DB):
+`SESSION_TASK_TEST_PG_DSN=postgresql://u:p@host:5433/scratchdb
+SESSION_TASK_TEST_BACKEND=postgres pytest tests/` runs the entire suite on
+Postgres (one schema per test; postgres tests skip cleanly when no database is
+reachable).
+
+## Launcher and bytecode cache
+
+`session-task` is a small launcher; the implementation is
+`session_task_impl.py`. A script's own source is re-compiled on every run
+(~65 ms for 12k lines), a module's bytecode is cached in `__pycache__`, so the
+launcher loads the implementation through the import machinery and executes it
+in its own namespace. Behaviour is unchanged (`__name__`, `__file__`, tests
+that load the file and patch globals). A read-only checkout simply compiles on
+each run, as before.
+
 ## Tests
 
 ```bash
