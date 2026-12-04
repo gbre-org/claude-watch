@@ -374,6 +374,23 @@ database back as a plain legacy `queue.json` (rollback). `queue pg-status
 [--postgres]` shows schema version, items by status, history rows and mirror
 age; `--postgres` is a read-only probe that works while the backend is JSON.
 
+**History retention.** `item_history` is append-only and grows with every
+change. `queue history-prune [--older-than 90d] [--dry-run] [--batch N]
+[--json]` deletes history rows older than the threshold (units `Nd`/`Nh`/`Nm`,
+default `90d`) in batched statements, always keeping the newest row of every
+item that still exists in `queue_items`. Idempotent (a second run deletes
+nothing); `--dry-run` only counts. On the JSON backend it reports that there is
+no history table and exits 0. It does not touch `queue_items`, so it needs no
+queue lock. Run it periodically (e.g. daily) from the host scheduler.
+
+**Read-only listing.** `queue list --no-reconcile` skips the hostjob self-heal
+write, for hook/evaluator read paths. The container evaluators
+`eval-unacked-agent-completion` and `eval-orphaned-running-hard-gate` call
+`session-task queue list --json --no-reconcile` so they see committed state on
+either backend (the `queue.json` mirror lags up to ~1.5 s on Postgres); they
+fall back to reading `queue.json` when `session-task` is not on PATH, exits
+non-zero, times out (4 s), or `$CLAUDE_QUEUE_FILE` is set.
+
 **Cutover** (from JSON; the queue must be quiescent, i.e. stop writers or do it
 in a quiet window):
 

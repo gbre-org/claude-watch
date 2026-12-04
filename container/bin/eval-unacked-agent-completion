@@ -19,7 +19,9 @@ the item out of `waiting`):
 (`queue abandon` also resolves it.) Nothing else counts -- not event-ack,
 not unwait (refused while unacked).
 
-Reads queue.json directly (no daemon join). exit 0 = ALLOW, 1 = DENY with a
+Reads queue state via `session-task queue list --json` (committed state on
+either queue backend), falling back to queue.json when session-task is not
+available or $CLAUDE_QUEUE_FILE is set (no daemon join). exit 0 = ALLOW, 1 = DENY with a
 banner on stderr. Default-open: missing/corrupt queue file, exempt command, or
 any unexpected exception -> ALLOW. Queue path: $CLAUDE_QUEUE_FILE or
 ~/.config/session/queue.json.
@@ -30,6 +32,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -56,21 +60,49 @@ _EXEMPT_PATTERNS = [
     r"/opt/claude-container/watchers/",
 ]
 _EXEMPT_RE = re.compile(r"^\s*(" + "|".join(_EXEMPT_PATTERNS) + r")")
+_ST_TIMEOUT = 4.0
 
 
 def _queue_file() -> Path:
     o = os.environ.get("CLAUDE_QUEUE_FILE", "").strip()
     return Path(o) if o else Path(os.path.expanduser("~/.config/session/queue.json"))
 
+def _session_task_items(extra_args=()):
+    """Committed queue items via ``session-task queue list --json``, or None
+    when that path is unavailable (CLAUDE_QUEUE_FILE override set, session-task
+    not on PATH, non-zero exit, timeout, bad JSON). Read-only (--no-reconcile).
+    queue.json is only an async mirror on the Postgres backend (lags ~1.5 s),
+    so asking session-task is the only way to see committed state."""
+    if os.environ.get("CLAUDE_QUEUE_FILE", "").strip():
+        return None
+    exe = shutil.which("session-task")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run(
+            [exe, "queue", "list", "--json", "--no-reconcile", *extra_args],
+            capture_output=True, text=True, timeout=_ST_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return None
+        items = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(items, list):
+        return None
+    return [it for it in items if isinstance(it, dict)]
+
 
 def _unacked() -> list:
-    try:
-        data = json.loads(_queue_file().read_text())
-    except (OSError, ValueError):
-        return []
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        return []
+    items = _session_task_items()
+    if items is None:
+        try:
+            data = json.loads(_queue_file().read_text())
+        except (OSError, ValueError):
+            return []
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
     return [
         it for it in items
         if isinstance(it, dict) and it.get("status") == "waiting"
@@ -125,9 +157,23 @@ def evaluate(cmd: str) -> int:
 def _self_test() -> int:
     import tempfile
     failures = []
+    ORIG_PATH = os.environ.get("PATH", "")
 
     def fail(m):
         failures.append(m)
+
+    def fake_session_task(td, items=None, rc=0, raw=None):
+        """Put a stub `session-task` first on PATH printing `items` as JSON."""
+        bindir = Path(td) / "fakebin"
+        bindir.mkdir(exist_ok=True)
+        body = raw if raw is not None else json.dumps(items)
+        (Path(td) / "st.out").write_text(body)
+        stub = bindir / "session-task"
+        stub.write_text("#!/bin/sh\n"
+                        "echo \"$@\" > '%s/st.args'\n"
+                        "cat '%s/st.out'\nexit %d\n" % (td, td, rc))
+        stub.chmod(0o755)
+        os.environ["PATH"] = "%s:%s" % (bindir, ORIG_PATH)
 
     def setup(td, items):
         os.environ["CLAUDE_QUEUE_FILE"] = str(Path(td) / "queue.json")
@@ -165,7 +211,45 @@ def _self_test() -> int:
         (Path(td) / "queue.json").write_text("{not json")
         if evaluate("ls") != 0:
             fail("corrupt queue should allow (default-open)")
+    # session-task path (no CLAUDE_QUEUE_FILE): committed state wins over a
+    # stale queue.json mirror.
     os.environ.pop("CLAUDE_QUEUE_FILE", None)
+    with tempfile.TemporaryDirectory() as td:
+        fake_session_task(td, [pend])
+        if evaluate("ls") != 1:
+            fail("session-task reports unacked completion -> DENY")
+        args = (Path(td) / "st.args").read_text()
+        if "--json" not in args or "--no-reconcile" not in args:
+            fail("session-task must be called read-only with --json: %r" % args)
+        fake_session_task(td, [{"id": "q-2", "status": "running"}])
+        if evaluate("ls") != 0:
+            fail("session-task reports no unacked -> ALLOW")
+        fake_session_task(td, [dict(pend, kind="ci")])
+        if evaluate("ls") != 0:
+            fail("ci rows never gate")
+        # stale mirror says unacked, session-task says acked -> trust session-task
+        os.environ["HOME"] = td
+        qd = Path(td) / ".config" / "session"
+        qd.mkdir(parents=True)
+        (qd / "queue.json").write_text(json.dumps({"items": [pend]}))
+        fake_session_task(td, [])
+        if evaluate("ls") != 0:
+            fail("stale queue.json must not override session-task")
+        # session-task failing -> fall back to queue.json
+        fake_session_task(td, [], rc=1)
+        if evaluate("ls") != 1:
+            fail("session-task rc!=0 -> fall back to queue.json (DENY)")
+        fake_session_task(td, raw="not json")
+        if evaluate("ls") != 1:
+            fail("session-task bad JSON -> fall back to queue.json (DENY)")
+        # session-task absent -> queue.json fallback
+        os.environ["PATH"] = "/nonexistent"
+        if evaluate("ls") != 1:
+            fail("no session-task -> queue.json fallback (DENY)")
+        (qd / "queue.json").unlink()
+        if evaluate("ls") != 0:
+            fail("no session-task + no queue.json -> ALLOW")
+    os.environ["PATH"] = ORIG_PATH
     if failures:
         print("FAIL: %d case(s):" % len(failures), file=sys.stderr)
         for f in failures:
