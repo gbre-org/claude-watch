@@ -1789,6 +1789,59 @@ def _pg_probe():
     return True, lines
 
 
+def _history_prune_pg(conn, cutoff_iso, dry_run, batch=5000):
+    """Delete item_history rows older than cutoff. The newest history row of
+    every item that still exists in queue_items is always kept, so a live item
+    never loses its latest after-image. Batched; idempotent."""
+    keep = ("hid NOT IN (SELECT max(h2.hid) FROM item_history h2 "
+            "JOIN queue_items qi ON qi.id = h2.item_id GROUP BY h2.item_id)")
+    where = f"at < '{cutoff_iso}'::timestamptz AND {keep}"
+    total = int(conn.query("SELECT count(*) FROM item_history")[0][0])
+    n = int(conn.query(f"SELECT count(*) FROM item_history WHERE {where}")[0][0])
+    if dry_run:
+        return total, n, 0
+    deleted = 0
+    while True:
+        got = int(conn.query(
+            "WITH d AS (DELETE FROM item_history WHERE hid IN ("
+            f"SELECT hid FROM item_history WHERE {where} ORDER BY hid "
+            f"LIMIT {int(batch)}) RETURNING 1) SELECT count(*) FROM d")[0][0])
+        deleted += got
+        if got < batch:
+            break
+    return total, n, deleted
+
+
+def cmd_queue_history_prune(args):
+    """Retention for the Postgres `item_history` table (append-only, one row
+    per change). JSON backend has no such table: reports and exits 0."""
+    try:
+        age = _parse_duration(args.older_than)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+    if _queue_backend() != "postgres":
+        print("backend=json: no item_history table; nothing to prune")
+        return
+    cutoff = (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = _pg_connect()
+    try:
+        total, eligible, deleted = _history_prune_pg(
+            conn, cutoff, args.dry_run, batch=args.batch)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps({"cutoff": cutoff, "dry_run": bool(args.dry_run),
+                          "history_rows": total, "eligible": eligible,
+                          "deleted": deleted}))
+    elif args.dry_run:
+        print(f"would prune {eligible} of {total} item_history rows "
+              f"older than {cutoff}")
+    else:
+        print(f"pruned {deleted} of {total} item_history rows "
+              f"older than {cutoff}")
+
+
 def cmd_queue_pg_status(args):
     backend = _queue_backend()
     if getattr(args, "postgres", False):
@@ -5619,7 +5672,8 @@ def cmd_queue_list(args):
     # on error we release the lock read-only and render the raw items. When
     # nothing changes we also release without a write (no spurious churn).
     try:
-        reconciled = _reconcile_hostjob_rows(data["items"])
+        reconciled = (False if getattr(args, "no_reconcile", False)
+                      else _reconcile_hostjob_rows(data["items"]))
         if reconciled:
             _queue_write_and_unlock(fh, data)
             items = list(data["items"])
@@ -11813,6 +11867,10 @@ def build_parser():
     q_list.add_argument(
         "--ci-only", action="store_true", help="Show ONLY passive CI rows.")
     q_list.add_argument("--json", action="store_true")
+    q_list.add_argument(
+        "--no-reconcile", action="store_true",
+        help="Read-only: skip the hostjob self-heal write. For hook/evaluator "
+             "read paths that must never mutate the queue.")
 
     q_ci = qsub.add_parser(
         "ci",
@@ -12675,6 +12733,16 @@ def build_parser():
     q_pgmirror.add_argument("--once", action="store_true")
     qsub.add_parser("pg-export-json",
                     help="Rollback: write the Postgres queue back to queue.json")
+    q_hp = qsub.add_parser(
+        "history-prune",
+        help="Postgres backend: delete item_history rows older than "
+             "--older-than (keeps each live item's newest row); idempotent")
+    q_hp.add_argument("--older-than", default="90d",
+                      help="age threshold, Nd/Nh/Nm (default 90d)")
+    q_hp.add_argument("--dry-run", "-n", action="store_true")
+    q_hp.add_argument("--batch", type=int, default=5000,
+                      help="rows deleted per statement (default 5000)")
+    q_hp.add_argument("--json", action="store_true")
     q_pgs = qsub.add_parser("pg-status", help="Show queue backend state "
                             "(JSON: backend=json, exit 0; Postgres only when "
                             "it is the backend or with --postgres)")
@@ -12796,6 +12864,7 @@ def main():
             "pg-mirror": cmd_queue_pg_mirror,
             "pg-export-json": cmd_queue_pg_export_json,
             "pg-status": cmd_queue_pg_status,
+            "history-prune": cmd_queue_history_prune,
             "lock": cmd_queue_lock,
             "unlock": cmd_queue_unlock,
             "locks": cmd_queue_locks,

@@ -13,6 +13,9 @@ RESOLVING. This gate re-couples them: cleared ONLY by resolving the item
 (``session-task queue done|abandon|resurrect``) or by the agent coming back
 alive -- never by an event-ack.
 
+Queue state is read via `session-task queue list --json` (queue.json fallback
+when session-task is unavailable or $CLAUDE_QUEUE_FILE is set).
+
 DIVISION OF LABOR: the claude-watch daemon (``queue-check``, cron) is the
 AUTHORITATIVE detector; it does the active-agents liveness join with full
 default-open semantics (``compute_hard_gate_orphans`` in src/queue_check.rs)
@@ -33,6 +36,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -81,6 +86,7 @@ _EXEMPT_PATTERNS = [
     r"/opt/claude-container/watchers/",
 ]
 _EXEMPT_RE = re.compile(r"^\s*(" + "|".join(_EXEMPT_PATTERNS) + r")")
+_ST_TIMEOUT = 4.0
 
 
 def _is_exempt(cmd: str) -> bool:
@@ -102,12 +108,44 @@ def _get_pending() -> list:
         return []
     return [p for p in pending if isinstance(p, dict) and p.get("queue_id")]
 
+def _session_task_items(extra_args=()):
+    """Committed queue items via ``session-task queue list --json``, or None
+    when that path is unavailable (CLAUDE_QUEUE_FILE override set, session-task
+    not on PATH, non-zero exit, timeout, bad JSON). Read-only (--no-reconcile).
+    queue.json is only an async mirror on the Postgres backend (lags ~1.5 s),
+    so asking session-task is the only way to see committed state."""
+    if os.environ.get("CLAUDE_QUEUE_FILE", "").strip():
+        return None
+    exe = shutil.which("session-task")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run(
+            [exe, "queue", "list", "--json", "--no-reconcile", *extra_args],
+            capture_output=True, text=True, timeout=_ST_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return None
+        items = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(items, list):
+        return None
+    return [it for it in items if isinstance(it, dict)]
+
 
 _QUEUE_UNREADABLE = object()
 
 
 def _read_queue_map():
-    """Return {id: item} or _QUEUE_UNREADABLE on any read/parse error."""
+    """Return {id: item} or _QUEUE_UNREADABLE on any read/parse error.
+
+    Prefers session-task (committed state on either backend). Its live-set
+    listing omits terminal items, which this evaluator already treats the same
+    as "gone" (-> resolved); --ci keeps passive CI rows in the live set."""
+    live = _session_task_items(("--ci",))
+    if live is not None:
+        return {it["id"]: it for it in live if it.get("id")}
     qf = _queue_file()
     if not qf.exists():
         return {}
@@ -218,9 +256,23 @@ def evaluate(cmd: str) -> int:
 def _self_test() -> int:
     import tempfile
     failures = []
+    ORIG_PATH = os.environ.get("PATH", "")
 
     def fail(m):
         failures.append(m)
+
+    def fake_session_task(td, items=None, rc=0, raw=None):
+        """Put a stub `session-task` first on PATH printing `items` as JSON."""
+        bindir = Path(td) / "fakebin"
+        bindir.mkdir(exist_ok=True)
+        body = raw if raw is not None else json.dumps(items)
+        (Path(td) / "st.out").write_text(body)
+        stub = bindir / "session-task"
+        stub.write_text("#!/bin/sh\n"
+                        "echo \"$@\" > '%s/st.args'\n"
+                        "cat '%s/st.out'\nexit %d\n" % (td, td, rc))
+        stub.chmod(0o755)
+        os.environ["PATH"] = "%s:%s" % (bindir, ORIG_PATH)
 
     def _setup(td, pending=None, queue=None, agents=None):
         os.environ["CLAUDE_HARD_GATE_PENDING_FILE"] = str(td / "pending.json")
@@ -297,6 +349,45 @@ def _self_test() -> int:
                agents=[])
         if evaluate("ls") != 1:
             fail("mixed: one still unresolved -> DENY")
+
+    # session-task path (no CLAUDE_QUEUE_FILE): committed state wins over a
+    # stale queue.json mirror.
+    os.environ.pop("CLAUDE_QUEUE_FILE", None)
+    with tempfile.TemporaryDirectory() as td:
+        _setup(Path(td), pending=[dead], agents=[])
+        os.environ.pop("CLAUDE_QUEUE_FILE", None)
+        fake_session_task(td, [{"id": "q-1", "status": "running"}])
+        if evaluate("ls") != 1:
+            fail("session-task: still running -> DENY")
+        args = (Path(td) / "st.args").read_text()
+        if "--json" not in args or "--no-reconcile" not in args:
+            fail("session-task must be called read-only with --json: %r" % args)
+        fake_session_task(td, [])
+        if evaluate("ls") != 0:
+            fail("session-task: item absent (terminal) -> ALLOW")
+        fake_session_task(td, [{"id": "q-1", "status": "quarantined"}])
+        if evaluate("ls") != 0:
+            fail("session-task: quarantined -> ALLOW")
+        # stale mirror still says running, session-task says gone -> ALLOW
+        os.environ["HOME"] = td
+        qd = Path(td) / ".config" / "session"
+        qd.mkdir(parents=True)
+        (qd / "queue.json").write_text(
+            json.dumps({"items": [{"id": "q-1", "status": "running"}]}))
+        fake_session_task(td, [])
+        if evaluate("ls") != 0:
+            fail("stale queue.json must not override session-task")
+        # session-task failing -> fall back to queue.json (still running -> DENY)
+        fake_session_task(td, [], rc=1)
+        if evaluate("ls") != 1:
+            fail("session-task rc!=0 -> queue.json fallback (DENY)")
+        fake_session_task(td, raw="not json")
+        if evaluate("ls") != 1:
+            fail("session-task bad JSON -> queue.json fallback (DENY)")
+        os.environ["PATH"] = "/nonexistent"
+        if evaluate("ls") != 1:
+            fail("no session-task -> queue.json fallback (DENY)")
+    os.environ["PATH"] = ORIG_PATH
 
     for k in ("CLAUDE_HARD_GATE_PENDING_FILE", "CLAUDE_QUEUE_FILE", "CLAUDE_AGENTS_STATE"):
         os.environ.pop(k, None)
