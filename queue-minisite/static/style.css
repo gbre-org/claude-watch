@@ -215,6 +215,7 @@ html.header-collapsed .topbar .density-control { display: none; }
 .count-running  { color: var(--running);  border-color: var(--running); }
 .count-starting { color: var(--starting); border-color: var(--starting); }
 .count-blocked  { color: var(--blocked);  border-color: var(--blocked); }
+.count-waiting  { color: var(--muted, #93a1a1); border-color: var(--muted, #93a1a1); }
 .count-wedged   { color: var(--wedged);   border-color: var(--wedged); }
 .count-quarantined { color: var(--quarantined); border-color: var(--quarantined); }
 .count-other    { color: var(--other);    border-color: var(--other); }
@@ -569,6 +570,8 @@ html.header-collapsed .topbar .density-control { display: none; }
 
 .item.state-running   { border-left-color: var(--running); }
 .item.state-starting  { border-left-color: var(--starting); background: color-mix(in srgb, var(--starting) 6%, var(--bg-alt)); }
+.item.state-waiting-external,
+.item.state-waiting-scheduled { border-left-color: var(--muted, #93a1a1); background: var(--bg-alt); }
 .item.state-blocked   { border-left-color: var(--blocked); background: color-mix(in srgb, var(--blocked) 6%, var(--bg-alt)); }
 /* Scope-holding attention states. Both are tinted (not faded like the
    terminal states) because the work is NOT over: the item still owns its
@@ -650,6 +653,8 @@ html.header-collapsed .topbar .density-control { display: none; }
 .badge.state-running   { background: var(--running); }
 .badge.state-starting  { background: var(--starting); color: #fff; }
 .badge.state-blocked   { background: var(--blocked); color: #fff; }
+.badge.state-waiting-external,
+.badge.state-waiting-scheduled { background: var(--muted, #93a1a1); color: #fff; }
 .badge.state-pending   { background: var(--pending); color: #000; }
 .badge.state-done      { background: var(--done); }
 .badge.state-abandoned { background: var(--abandoned); }

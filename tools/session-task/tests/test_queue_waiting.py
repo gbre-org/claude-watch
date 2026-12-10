@@ -274,3 +274,18 @@ def test_heartbeat_pid_backcompat():
         q = _running(env)
         _run(env, "queue", "heartbeat", q, "--pid", str(os.getpid()))
         assert _show(env, q)["status"] == "running"
+
+
+def test_wait_class_flag_stored_cleared_and_validated():
+    with tempfile.TemporaryDirectory() as tmp:
+        env = _env(tmp)
+        q = _running(env)
+        r = _run(env, "queue", "wait", q, "--on", "event:devils-4k-release",
+                 "--class", "scheduled", "--json")
+        assert json.loads(r.stdout)["wait_class"] == "scheduled"
+        # Re-waiting without --class drops the stale classification.
+        r = _run(env, "queue", "wait", q, "--on", "reply:botchat:7", "--json")
+        assert "wait_class" not in json.loads(r.stdout)
+        # Invalid class is refused (argparse choices -> exit 2).
+        _run(env, "queue", "wait", q, "--on", "reply:botchat:7",
+             "--class", "bogus", expect_exit=2)

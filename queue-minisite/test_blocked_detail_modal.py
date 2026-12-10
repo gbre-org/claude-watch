@@ -300,7 +300,7 @@ class BlockedDetailModalTest(unittest.TestCase):
         (q-2026-05-20-db66).
         """
         js = (HERE / "static" / "refresh.js").read_text()
-        fn = re.search(r"function renderBlockedItem\(it\) \{(.*?)\n  \}", js, re.S)
+        fn = re.search(r"function renderBlockedItem\(it, cls\) \{(.*?)\n  \}", js, re.S)
         self.assertIsNotNone(fn, "renderBlockedItem is missing")
         markup = fn.group(1)
         self.assertIn("log-clickable", markup)

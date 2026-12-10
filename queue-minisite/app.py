@@ -324,6 +324,8 @@ STATUS_SECTION: dict[str, str] = {
     # agent awaiting the coordinator's ack) shares the blocked section: it
     # is parked with no live owner by design. Its badge reads "waiting on
     # <thing>" (badge_label), never "running"/orphaned.
+    # A `waiting` row is further split by _wait_class() into blocked /
+    # external / scheduled; "blocked" here is only the fallback.
     "waiting": "blocked",
     "blocked": "blocked",
     "done": "done",
@@ -338,6 +340,8 @@ SECTION_KEYS: tuple[str, ...] = (
     "quarantined",
     "pending",
     "blocked",
+    "external",
+    "scheduled",
     "done",
     "abandoned",
     SECTION_UNKNOWN_KEY,
@@ -1894,6 +1898,69 @@ def _compute_ready_now(
     return True
 
 
+# ---------------------------------------------------------------------------
+# Waiting-item classification (Blocked / Waiting on others / Scheduled)
+# ---------------------------------------------------------------------------
+# Only work stuck on OUR OWN pipeline is "blocked" (red, header count). A wait
+# on a person/vendor, or on a far-future date, is healthy parking.
+WAIT_CLASSES: tuple[str, ...] = ("blocked", "external", "scheduled")
+# Wait kinds that mean "our own machinery has not finished".
+_OWN_WAIT_KINDS = frozenset(
+    {"workload", "ci", "train", "hostjob", "pr", "queue", "coordinator"}
+)
+# Waits whose resolution is a person replying.
+_EXTERNAL_WAIT_KINDS = frozenset({"reply"})
+# A deadline at least this far away means a scheduled recheck, not a stall.
+SCHEDULED_DEADLINE_DAYS = 7
+# event:<tag> refs, matched on the tag. Order: scheduled, own, else external.
+_SCHEDULED_EVENT_RE = re.compile(
+    r"(release|recheck|re-check|revisit|scheduled|reminder|\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
+_OWN_EVENT_RE = re.compile(
+    r"^(train|ci|workload|hostjob|queue|build|deploy|promote|torrent)",
+    re.IGNORECASE,
+)
+
+
+def _wait_class(item: dict[str, Any], now: datetime | None = None) -> str:
+    """Classify a waiting/blocked item: ``blocked`` | ``external`` | ``scheduled``.
+
+    Precedence: explicit ``wait_class`` field (set via
+    ``session-task queue wait --class``) > status ``blocked`` / coordinator
+    ack > far-future deadline (scheduled) > wait kind > event tag pattern.
+    Unknown event tags default to ``external`` (not alarming).
+    """
+    explicit = str(item.get("wait_class") or "").strip().lower()
+    if explicit in WAIT_CLASSES:
+        return explicit
+    if item.get("status") != "waiting":
+        return "blocked"
+    w = item.get("wait_on") or {}
+    kind = str(w.get("kind") or "").lower()
+    ref = str(w.get("ref") or "")
+    if kind == "coordinator":
+        return "blocked"
+    dl = _parse_iso(item.get("wait_deadline"))
+    if dl is not None:
+        ref_now = now or datetime.now(timezone.utc)
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        if (dl - ref_now).total_seconds() >= SCHEDULED_DEADLINE_DAYS * 86400:
+            return "scheduled"
+    if kind in _OWN_WAIT_KINDS:
+        return "blocked"
+    if kind in _EXTERNAL_WAIT_KINDS:
+        return "external"
+    if kind == "event":
+        if _SCHEDULED_EVENT_RE.search(ref):
+            return "scheduled"
+        if _OWN_EVENT_RE.search(ref):
+            return "blocked"
+        return "external"
+    return "blocked"
+
+
 def _waiting_reason(item: dict[str, Any]) -> str:
     """Human text for a `waiting` item (shown where a block reason would be)."""
     w = item.get("wait_on") or {}
@@ -2218,6 +2285,24 @@ def _shape(
             else _waiting_reason(item)
         ),
         "badge_label": _badge_label(item, status),
+        # Wait classification (blocked|external|scheduled) + the plain
+        # wait_on ref / note the card shows. Empty for non-wait rows.
+        "wait_class": (
+            _wait_class(item, now) if status in ("waiting", "blocked") else ""
+        ),
+        "wait_ref": (
+            "{}:{}".format(
+                (item.get("wait_on") or {}).get("kind", ""),
+                (item.get("wait_on") or {}).get("ref", ""),
+            )
+            if status == "waiting"
+            and (item.get("wait_on") or {}).get("kind") not in (None, "coordinator")
+            else ""
+        ),
+        "wait_note": (item.get("wait_note") or "") if status == "waiting" else "",
+        "wait_deadline_iso": (
+            (item.get("wait_deadline") or "") if status == "waiting" else ""
+        ),
         # Manual scope-lock (``queue lock``) state. ``locked`` gates the
         # LOCKED badge + suppresses the READY badge / demotes FORCE START in
         # the pending card. ``lock_blockers`` are the overlapping locked
@@ -2822,6 +2907,8 @@ def _render_payload(
         )
         st = s["status"]
         key = STATUS_SECTION.get(st)
+        if key == "blocked":
+            key = s["wait_class"] or "blocked"
         if key is None:
             key = SECTION_UNKNOWN_KEY
             unknown_statuses.add(st)
@@ -2833,6 +2920,8 @@ def _render_payload(
     quarantined = buckets["quarantined"]
     pending = buckets["pending"]
     blocked = buckets["blocked"]
+    external = buckets["external"]
+    scheduled = buckets["scheduled"]
     done = buckets["done"]
     abandoned = buckets["abandoned"]
     other = buckets[SECTION_UNKNOWN_KEY]
@@ -2860,6 +2949,9 @@ def _render_payload(
     # `+00:00`-suffixed timestamps) and matches how the done / abandoned
     # sections already sort. Items missing `created_at` sort last.
     blocked.sort(key=lambda a: a.get("created_at_iso") or "", reverse=True)
+    external.sort(key=lambda a: a.get("created_at_iso") or "", reverse=True)
+    # Scheduled: soonest deadline first (nearest recheck on top).
+    scheduled.sort(key=lambda a: a.get("wait_deadline_iso") or "9999")
     # Wedged / quarantined: newest event first. Both are attention-required
     # states that still hold their scope, and the freshest one is the one the
     # operator is most likely reasoning about right now. Items missing the
@@ -2971,6 +3063,8 @@ def _render_payload(
         "wedged": wedged,
         "quarantined": quarantined,
         "blocked": blocked,
+        "external": external,
+        "scheduled": scheduled,
         "pending": pending,
         "done_recent": done_recent,
         "abandoned_recent": abandoned_recent,
@@ -2987,6 +3081,8 @@ def _render_payload(
             "wedged": len(wedged),
             "quarantined": len(quarantined),
             "blocked": len(blocked),
+            "external": len(external),
+            "scheduled": len(scheduled),
             "pending": len(pending),
             # Union of live queue.json done items + archive-only history.
             "done": done_total,
@@ -6948,6 +7044,9 @@ def api_queue_meta(qid: str) -> Any:
         # the section.
         "block_reason": shaped["block_reason"],
         "badge_label": shaped["badge_label"],
+        "wait_class": shaped["wait_class"],
+        "wait_ref": shaped["wait_ref"],
+        "wait_note": shaped["wait_note"],
         "created_at": shaped["created_at_iso"],
         "started_at": shaped["started_at_iso"],
         "completed_at": shaped["completed_at_iso"],

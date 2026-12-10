@@ -8597,6 +8597,10 @@ WAIT_KINDS = (
     "pr", "ci", "workload", "hostjob", "reply", "event", "train",
     "coordinator",
 )
+# Optional explicit classification shown on the dashboard: blocked = stuck on
+# our own work, external = waiting on a person/vendor, scheduled = a future
+# date/recheck. Unset -> the dashboard infers it from the wait kind.
+WAIT_CLASSES = ("blocked", "external", "scheduled")
 WAIT_DEFAULT_DEADLINE = timedelta(hours=4)
 WAIT_COORDINATOR_DEADLINE = timedelta(minutes=15)
 WAIT_EVENT_LOOKBACK_SECONDS = 120
@@ -8652,7 +8656,8 @@ def _wait_describe(it):
     return out
 
 
-def _apply_wait(target, kind, ref, deadline, note, done_on_success, by):
+def _apply_wait(target, kind, ref, deadline, note, done_on_success, by,
+                wait_class=None):
     """Mutate `target` into status=waiting. Caller holds the queue lock and
     recomputes group heads. The agent binding moves to `last_agent_id`: a
     waiting item has no owner, and keeping `agent_id` would trip the
@@ -8674,6 +8679,10 @@ def _apply_wait(target, kind, ref, deadline, note, done_on_success, by):
     target["wait_note"] = note or ""
     target["wait_done_on_success"] = bool(done_on_success)
     target["wait_set_by"] = by
+    if wait_class:
+        target["wait_class"] = wait_class
+    else:
+        target.pop("wait_class", None)
     target.pop("wait_overdue_notified_at", None)
     target["group_head"] = False
 
@@ -8684,7 +8693,7 @@ def _wake_fields(target, how):
     target["wait_resolved_at"] = _fmt_ts()
     target["wait_resolved_by"] = how
     target["last_wait_on"] = target.pop("wait_on", None)
-    for k in ("wait_deadline", "wait_overdue_notified_at"):
+    for k in ("wait_deadline", "wait_overdue_notified_at", "wait_class"):
         target.pop(k, None)
 
 
@@ -8721,6 +8730,10 @@ def cmd_queue_wait(args):
                              "`queue agent-finished`")
         deadline = (_parse_deadline(args.deadline) if args.deadline
                     else WAIT_DEFAULT_DEADLINE)
+        wait_class = (getattr(args, "wait_class", None) or "").strip().lower()
+        if wait_class and wait_class not in WAIT_CLASSES:
+            raise ValueError(
+                f"bad --class {wait_class!r} (use {'|'.join(WAIT_CLASSES)})")
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -8743,7 +8756,8 @@ def cmd_queue_wait(args):
             fh.close()
             sys.exit(1)
         _apply_wait(target, kind, ref, deadline, args.note,
-                    args.done_on_success, by="cli")
+                    args.done_on_success, by="cli",
+                    wait_class=wait_class or None)
         _recompute_group_heads(items)
         updated = dict(target)
         _queue_write_and_unlock(fh, data)
@@ -12363,6 +12377,12 @@ def build_parser():
     q_wait.add_argument("--deadline", metavar="DUR",
                         help="Ns/Nm/Nh/Nd (default 4h)")
     q_wait.add_argument("--note", default="")
+    q_wait.add_argument(
+        "--class", dest="wait_class", metavar="CLASS",
+        choices=WAIT_CLASSES,
+        help="dashboard section: blocked (stuck on our own work) | external "
+             "(waiting on a person/vendor) | scheduled (future date/recheck). "
+             "Default: inferred from the --on kind.")
     q_wait.add_argument(
         "--done-on-success", action="store_true",
         help="close the item as done (instead of reopening it to pending) "

@@ -246,6 +246,8 @@
       {% if totals.wedged %}<span class="count count-wedged" title="in-flight items whose owning agent is stuck — still holding their scope">{{ totals.wedged }} wedged</span>{% endif %}
       {% if totals.quarantined %}<span class="count count-quarantined" title="abandoned without evidence the agent is gone — STILL HOLDING their scope, waiting on an operator decision">{{ totals.quarantined }} quarantined</span>{% endif %}
       {% if totals.blocked %}<span class="count count-blocked" title="items parked on an external blocker (human greenlight, third-party API, etc.) — NOT alert candidates">{{ totals.blocked }} blocked</span>{% endif %}
+      {% if totals.external %}<span class="count count-waiting" title="parked on a person or vendor (reply, Apple, Debian, ...) - not our own stalled work">{{ totals.external }} waiting on others</span>{% endif %}
+      {% if totals.scheduled %}<span class="count count-waiting" title="parked until a future date or recheck">{{ totals.scheduled }} scheduled</span>{% endif %}
       {% if totals.other %}<span class="count count-other" title="items whose status this UI does not recognise — rendered in the fallback section rather than hidden">{{ totals.other }} unrecognised</span>{% endif %}
       <span class="count count-pending" title="pending items">{{ totals.pending }} pending</span>
       {% if orphan_count %}<span class="count count-orphan" title="running items with no live owner">{{ orphan_count }} orphan</span>{% endif %}
@@ -786,10 +788,15 @@
        RUNNING then the spawnable PENDING backlog before the parked pile.
        Still ABOVE the terminal DONE / ABANDONED sections, since blocked
        items are live queue state. #}
-    {% if blocked %}
-    <details id="section-blocked" class="queue-section" data-section-key="blocked">
-      <summary class="section-summary"><h2 class="section-title">Blocked <span class="section-count">{{ totals.blocked }}</span></h2></summary>
-      {% for it in blocked %}
+    {# Three sections share one card: only "blocked" (our own work) is red;
+       "external" (person/vendor) and "scheduled" (future date) are muted.
+       Classification is app.py _wait_class(); MUST mirror refresh.js
+       renderBlockedSection. #}
+    {% for sec in [('blocked', 'Blocked', blocked), ('external', 'Waiting on others', external), ('scheduled', 'Scheduled', scheduled)] %}
+    {% if sec[2] %}
+    <details id="section-{{ sec[0] }}" class="queue-section" data-section-key="{{ sec[0] }}">
+      <summary class="section-summary"><h2 class="section-title">{{ sec[1] }} <span class="section-count">{{ totals[sec[0]] }}</span></h2></summary>
+      {% for it in sec[2] %}
         {# CLICKABLE (botchat #2413). A blocked card carries the block
            reason as a plain paragraph, and compact density elides
            `.description` wholesale — so in compact the reason is invisible
@@ -802,7 +809,8 @@
            in sync with renderBlockedItem() in static/refresh.js. #}
         <article
           id="queue-{{ it.id }}"
-          class="item state-blocked log-clickable"
+          class="item state-{{ 'blocked' if sec[0] == 'blocked' else 'waiting-' ~ sec[0] }} log-clickable"
+          data-wait-class="{{ sec[0] }}"
           data-queue-id="{{ it.id }}"
           data-queue-status="blocked"
           data-created-by="{{ it.created_by }}"
@@ -814,14 +822,15 @@
           aria-label="View details for {{ it.id }}, including the block reason"
           title="Click to view item details + the full block reason.">
           <header class="item-head">
-            <span class="badge state-blocked" title="parked on an external blocker or event; no live agent expected">{{ it.badge_label or 'blocked' }}</span>
+            <span class="badge state-{{ 'blocked' if sec[0] == 'blocked' else 'waiting-' ~ sec[0] }}" title="parked on an external blocker or event; no live agent expected">{{ it.badge_label or 'blocked' }}</span>
             {% if it.group_head %}<span class="badge ghead" title="head of serialization group">head</span>{% endif %}
             <span class="id">{{ it.id }}</span>
             <span class="prio" title="priority">p{{ it.priority }}</span>
             {{ model_tag(it) }}{{ ci_tag(it) }}
           </header>
           <p class="summary">{{ it.summary }}</p>
-          {% if it.block_reason %}<p class="description"><strong>blocker:</strong> {{ it.block_reason }}</p>{% endif %}
+          {% if it.wait_ref %}<p class="description wait-line"><strong>waiting on:</strong> <code>{{ it.wait_ref }}</code>{% if it.wait_note %} &mdash; {{ it.wait_note }}{% endif %}</p>
+          {% elif it.block_reason %}<p class="description"><strong>blocker:</strong> {{ it.block_reason }}</p>{% endif %}
           <div class="age">
             <span
               {% if it.blocked_at_iso %}data-local-time-iso="{{ it.blocked_at_iso }}" data-local-time-title-only{% endif %}
@@ -843,6 +852,7 @@
       {% endfor %}
     </details>
     {% endif %}
+    {% endfor %}
 
     {# ---------- OTHER (unrecognised status) ----------
        The fallback bucket, and the actual point of this whole section set.
