@@ -444,14 +444,17 @@ class RendererParityTest(unittest.TestCase):
 
     def test_every_section_key_is_rendered_by_both_paths(self):
         for key in self.appmod.SECTION_KEYS:
-            self.assertIn(
-                f'id="section-{key}"',
-                self.template,
+            # blocked/external/scheduled share one looped renderer, so they
+            # are declared as a loop tuple / renderWaitSection call instead
+            # of a literal id.
+            self.assertTrue(
+                f'id="section-{key}"' in self.template
+                or f"('{key}', " in self.template,
                 f"templates/index.html has no section for '{key}'",
             )
-            self.assertIn(
-                f"sectionHead('{key}'",
-                self.refresh,
+            self.assertTrue(
+                f"sectionHead('{key}'" in self.refresh
+                or f"renderWaitSection(state, '{key}'" in self.refresh,
                 f"static/refresh.js has no section renderer for '{key}'",
             )
 

@@ -246,6 +246,8 @@
     quarantined: true,
     pending: true,
     blocked: false,
+    external: false,
+    scheduled: false,
     other: true,
     done: false,
     abandoned: false,
@@ -617,7 +619,9 @@
     );
   }
 
-  function renderBlockedItem(it) {
+  function renderBlockedItem(it, cls) {
+    cls = cls || 'blocked';
+    const stateCls = cls === 'blocked' ? 'state-blocked' : `state-waiting-${cls}`;
     // Markup MUST mirror the BLOCKED block in templates/index.html.
     //
     // BLOCKED items are status=blocked — the owning agent moved itself
@@ -635,7 +639,7 @@
     // blocked section. Visible symptom: "BLOCKED 1" on first paint,
     // then disappears ~5s later.
     let head = '';
-    head += `<span class="badge state-blocked" title="parked on an external blocker or event; no live agent expected">${esc(it.badge_label || 'blocked')}</span>`;
+    head += `<span class="badge ${stateCls}" title="parked on an external blocker or event; no live agent expected">${esc(it.badge_label || 'blocked')}</span>`;
     if (it.group_head) head += '<span class="badge ghead" title="head of serialization group">head</span>';
     head += `<span class="id">${esc(it.id)}</span>`;
     head += `<span class="prio" title="priority">p${esc(it.priority)}</span>`;
@@ -653,7 +657,10 @@
     }
 
     let reasonHtml = '';
-    if (it.block_reason) {
+    if (it.wait_ref) {
+      reasonHtml = `<p class="description wait-line"><strong>waiting on:</strong> <code>${esc(it.wait_ref)}</code>` +
+        (it.wait_note ? ` &mdash; ${esc(it.wait_note)}` : '') + '</p>';
+    } else if (it.block_reason) {
       reasonHtml = `<p class="description"><strong>blocker:</strong> ${esc(it.block_reason)}</p>`;
     }
 
@@ -675,7 +682,7 @@
     // block in templates/index.html — an affordance present only there is
     // discarded by morphdom on the first 5s tick.
     return (
-      `<article id="queue-${attr(it.id)}" class="item state-blocked log-clickable" data-queue-id="${attr(it.id)}" data-queue-status="blocked" data-created-by="${attr(it.created_by || '')}" data-queue-summary="${attr(it.summary)}" data-queue-description="${attr(it.description)}" data-log-mode="meta" tabindex="0" role="button" aria-label="View details for ${attr(it.id)}, including the block reason" title="Click to view item details + the full block reason.">` +
+      `<article id="queue-${attr(it.id)}" class="item ${stateCls} log-clickable" data-wait-class="${attr(cls)}" data-queue-id="${attr(it.id)}" data-queue-status="blocked" data-created-by="${attr(it.created_by || '')}" data-queue-summary="${attr(it.summary)}" data-queue-description="${attr(it.description)}" data-log-mode="meta" tabindex="0" role="button" aria-label="View details for ${attr(it.id)}, including the block reason" title="Click to view item details + the full block reason.">` +
       `<header class="item-head">${head}</header>` +
       `<p class="summary">${esc(it.summary)}</p>` +
       reasonHtml +
@@ -1056,6 +1063,14 @@
   }
 
   function renderBlockedSection(state) {
+    // Three sections (blocked / external / scheduled) mirroring the Jinja
+    // loop in templates/index.html.
+    return renderWaitSection(state, 'blocked', 'Blocked') +
+      renderWaitSection(state, 'external', 'Waiting on others') +
+      renderWaitSection(state, 'scheduled', 'Scheduled');
+  }
+
+  function renderWaitSection(state, key, label) {
     // The Jinja template wraps the entire BLOCKED section in
     // `{% if blocked %}` — i.e. when the queue has zero blocked items,
     // there is NO #section-blocked element at all. Mirror that here:
@@ -1067,11 +1082,11 @@
     // simply delete the wrapper if it was present before, which is
     // what we want.
     const totals = state.totals || {};
-    const items = state.blocked || [];
+    const items = state[key] || [];
     if (!items.length) return '';
     return (
-      sectionHead('blocked', 'Blocked', esc(totals.blocked ?? items.length)) +
-      items.map(renderBlockedItem).join('') +
+      sectionHead(key, label, esc(totals[key] ?? items.length)) +
+      items.map((it) => renderBlockedItem(it, key)).join('') +
       '</details>'
     );
   }
@@ -1291,6 +1306,12 @@
     }
     if (totals.blocked) {
       html += `<span class="count count-blocked" title="items parked on an external blocker (human greenlight, third-party API, etc.) — NOT alert candidates">${esc(totals.blocked)} blocked</span>`;
+    }
+    if (totals.external) {
+      html += `<span class="count count-waiting" title="parked on a person or vendor (reply, Apple, Debian, ...) - not our own stalled work">${esc(totals.external)} waiting on others</span>`;
+    }
+    if (totals.scheduled) {
+      html += `<span class="count count-waiting" title="parked until a future date or recheck">${esc(totals.scheduled)} scheduled</span>`;
     }
     html += `<span class="count count-pending" title="pending items">${esc(totals.pending ?? 0)} pending</span>`;
     if (totals.other) {

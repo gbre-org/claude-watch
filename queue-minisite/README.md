@@ -15,7 +15,16 @@ Do not expose it to the public internet without a gate.
 
 Items are bucketed into sections from a single table, `STATUS_SECTION` in
 `app.py`. Section order is RUNNING → WEDGED → QUARANTINED → PENDING →
-BLOCKED → OTHER → DONE → ABANDONED.
+BLOCKED → WAITING ON OTHERS → SCHEDULED → OTHER → DONE → ABANDONED.
+
+`waiting` items are split by `_wait_class()` in `app.py`. Only **Blocked**
+(status `blocked`, or a wait on our own `workload`/`ci`/`train`/`hostjob`/`pr`
+work, or an unacked agent completion) is red and feeds the header blocked
+count. **Waiting on others** is `reply:*` and unrecognised `event:*` waits.
+**Scheduled** is a wait with a deadline 7+ days out or an `event:` tag
+containing release/recheck/a date. An explicit `wait_class`
+(`session-task queue wait ... --class blocked|external|scheduled`) always wins.
+Each card shows its `wait_on` ref and wait note.
 
 `WEDGED` and `QUARANTINED` sit directly under RUNNING because they are
 in-flight items that **still hold their scope**: a pending peer in the same
