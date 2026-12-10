@@ -643,6 +643,36 @@ def run_scenarios():
         f"expected None, got {la_blocked!r}",
     )
 
+    # ---- Scenario 10d: dependency expressed as a task: scope token (the
+    # only form queue.json stores; dep_blockers is NEVER persisted) on an
+    # upstream in a non-done state -> ready_age absent. Regression: q-1898
+    # (dep status `waiting`) paged WorkQueueReadyStuck as "no dep blockers".
+    print("\nScenario 10d: task: dep on waiting item -> ready_age absent")
+    dep_item = make_pending_item("q-s10d-dep", "downstream", age_seconds=1800)
+    dep_item["scope"] = ["media:x", "task:q-s10d-up"]
+    up_item = make_pending_item("q-s10d-up", "upstream waiting", age_seconds=1800)
+    up_item["status"] = "waiting"
+    up_item["group_head"] = False
+    write_queue(qjson, [dep_item, up_item])
+    write_agent_state(astate, [])
+    mod = load_exporter(env)
+    mod.collect()
+    check(
+        "S10d ready_age absent when task: dep status is waiting",
+        find_any_sample(mod, "worktask_queue_item_ready_age_seconds", "q-s10d-dep") is None,
+        "expected None",
+    )
+    # Dep done -> unblocked -> ready_age emitted.
+    up_item["status"] = "done"
+    write_queue(qjson, [dep_item, up_item])
+    mod = load_exporter(env)
+    mod.collect()
+    check(
+        "S10d ready_age emitted once task: dep is done",
+        find_any_sample(mod, "worktask_queue_item_ready_age_seconds", "q-s10d-dep") is not None,
+        "expected a sample",
+    )
+
     # ---- Scenario 10c: empty dep_blockers list -> ready_age emitted.
     # Symmetric backwards-compat: an explicit empty list (the normal case
     # from session-task queue's JSON output) must still emit ready_age.

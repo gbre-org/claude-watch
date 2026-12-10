@@ -1255,6 +1255,53 @@ def _publish_api_deaths(summaries, now_ts):
         ).set(len(deaths))
 
 
+def _item_dep_ids(item):
+    """Queue ids this item depends on (task: scope tokens + legacy depends_on).
+
+    Mirrors session-task's `_iter_dep_ids`. The canonical dep surface is the
+    `task:<id>` scope token; the `dep_blockers` field is only a computed
+    output of `queue show`/`queue add` and is NEVER stored in queue.json.
+    """
+    seen = []
+    for tok in item.get("scope") or []:
+        if isinstance(tok, str) and tok.startswith("task:") and len(tok) > 5:
+            if tok[5:] not in seen:
+                seen.append(tok[5:])
+    for d in item.get("depends_on") or []:
+        if isinstance(d, str) and d and d not in seen:
+            seen.append(d)
+    return seen
+
+
+def _unmet_deps(items_by_id, item):
+    """Deps that block `item`: any dep that is missing or not `done`.
+
+    Same rule as session-task's `_item_is_ready` (abandoned, waiting,
+    running, blocked, wedged, dangling all block; only `done` unblocks).
+    A dependency cycle blocks every member, as in session-task.
+    """
+    deps = _item_dep_ids(item)
+    if not deps:
+        return []
+    # Cycle check (DFS reachability back to the item itself).
+    root = item.get("id")
+    stack, seen = list(deps), set()
+    while stack:
+        cur = stack.pop()
+        if cur == root:
+            return list(deps)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        nxt = items_by_id.get(cur)
+        if nxt is not None:
+            stack.extend(_item_dep_ids(nxt))
+    return [
+        d for d in deps
+        if (items_by_id.get(d) or {}).get("status") != "done"
+    ]
+
+
 def collect():
     """Re-read queue.json + agent state and refresh all metrics."""
     try:
@@ -1286,6 +1333,7 @@ def collect():
     have_owner_signal = _report_owner_inputs(agent_state_status, bindings_status)
 
     items = data.get("items", [])
+    items_by_id = {x.get("id"): x for x in items if x.get("id")}
     # Passive external CI rows (`kind: ci`) have no owner or heartbeat by
     # design; they must not count as running/orphaned work. Their liveness is
     # checked by `session-task queue ci check` instead.
@@ -1588,7 +1636,12 @@ def collect():
         # items are simply omitted from both gauges; they are already
         # observable via the `dep_blockers` field in queue.json and the
         # upstream item's own running/pending state.
-        if status == "pending" and it.get("group_head") and not it.get("dep_blockers"):
+        if (
+            status == "pending"
+            and it.get("group_head")
+            and not it.get("dep_blockers")
+            and not _unmet_deps(items_by_id, it)
+        ):
             created_ts = _parse_ts(it.get("created_at"))
             if created_ts:
                 age = max(0.0, (now - created_ts).total_seconds())
