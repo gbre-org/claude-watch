@@ -2184,6 +2184,55 @@ def _list_valid_repos():
         return None
 
 
+_WORKTREE_TOKEN_PREFIX = "worktree:"
+
+
+def _is_train_repo(name):
+    """True when ``SESSION_TASK_REPOS_DIR/<name>`` is a merge-train repo.
+
+    Mechanical rule: its working copy carries
+    ``.gitea/workflows/merge-train.yml``. Agents on such repos each work in
+    their own git worktree and push their own ``train/*`` branch; the train
+    batches the landings, so repo-level serialization is pointless
+    (Andrew 2026-12-10). Opt-out: ``SESSION_TASK_NO_TRAIN_WORKTREE_SCOPE=1``.
+    """
+    if os.environ.get("SESSION_TASK_NO_TRAIN_WORKTREE_SCOPE", "").strip() not in ("", "0"):
+        return False
+    if not name or "/" in name or name.startswith("."):
+        return False
+    try:
+        return (SESSION_TASK_REPOS_DIR / name / ".gitea" / "workflows"
+                / "merge-train.yml").is_file()
+    except OSError:
+        return False
+
+
+def _rewrite_train_repo_scope(scope, qid):
+    """Rewrite ``repo:<r>`` / ``train:<r>/...`` tokens on merge-train repos to
+    a per-item ``worktree:<r>/<qid>`` token (exact-match, so it never overlaps
+    another item). Returns ``(new_scope, original_scope_or_None)``; the second
+    value is the pre-rewrite scope (kept on the item as ``orig_scope`` for
+    display/filtering) when anything changed. Non-train repos untouched."""
+    out, changed, seen = [], False, set()
+    for tok in scope:
+        repo = None
+        if isinstance(tok, str):
+            if tok.startswith("repo:"):
+                repo = tok[len("repo:"):].strip()
+            elif tok.startswith("train:"):
+                repo = tok[len("train:"):].split("/", 1)[0].split("@", 1)[0].strip()
+        if repo and _is_train_repo(repo):
+            new = f"{_WORKTREE_TOKEN_PREFIX}{repo}/{qid}"
+            changed = True
+            if new not in seen:
+                seen.add(new)
+                out.append(new)
+            continue
+        out.append(tok)
+    return (out, list(scope)) if changed else (list(scope), None)
+
+
+
 def _validate_repo_scope_tokens(tokens):
     """Validate that every `repo:<name>` token names a real repos-dir dir.
 
@@ -2416,6 +2465,10 @@ def _repo_scope_names(scope):
                 names.add(n)
         elif _is_branch_token(tok):
             names.add(_parse_branch_token(tok)[0])
+        elif tok.startswith(_WORKTREE_TOKEN_PREFIX):
+            n = tok[len(_WORKTREE_TOKEN_PREFIX):].split("/", 1)[0].strip()
+            if n:
+                names.add(n)
     return names
 
 
@@ -4778,6 +4831,21 @@ def cmd_queue_add(args):
             _task_token_target(t) for t in scope if _is_task_token(t)
         ]
 
+        new_id = _new_id()
+        # Ensure unique id even if secrets collides (vanishingly rare).
+        existing_ids = {it["id"] for it in items}
+        while new_id in existing_ids:
+            new_id = _new_id()
+
+        # Merge-train repos: every agent has its own git worktree + train/*
+        # branch, so rewrite repo:<r> to a per-item worktree:<r>/<qid> scope
+        # (never overlaps) and remember the original for display/filtering.
+        scope, orig_scope = _rewrite_train_repo_scope(scope, new_id)
+        if orig_scope:
+            print(f"note: merge-train repo scope rewritten {orig_scope} -> "
+                  f"{scope} (parallel worktree; no repo-level serialization)",
+                  file=sys.stderr)
+
         running_conflicts = _running_scope_conflicts(items, scope)
         # Note: --force-enqueue is preserved as a no-op for back-compat
         # with callers that still pass it. The default path now also
@@ -4806,12 +4874,6 @@ def cmd_queue_add(args):
                 },
             )
 
-        new_id = _new_id()
-        # Ensure unique id even if secrets collides (vanishingly rare).
-        existing_ids = {it["id"] for it in items}
-        while new_id in existing_ids:
-            new_id = _new_id()
-
         item = {
             "id": new_id,
             "description": args.description,
@@ -4824,6 +4886,8 @@ def cmd_queue_add(args):
             "created_at": _fmt_ts(),
             "created_by": args.created_by or "main-loop",
         }
+        if orig_scope:
+            item["orig_scope"] = orig_scope
         if context is not None:
             item["context"] = context
         if getattr(args, "remote_host", None):
