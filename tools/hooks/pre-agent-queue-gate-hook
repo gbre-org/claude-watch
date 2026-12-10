@@ -574,6 +574,11 @@ def _scope_repo_names(scope: list[str]) -> set[str]:
             repo = repo.strip()
             if sep and branch and repo and "/" not in repo:
                 names.add(repo)
+        elif tok.startswith("worktree:"):
+            # `worktree:<repo>/<qid>` (merge-train repo, per-item scope).
+            n = tok[len("worktree:"):].split("/", 1)[0].strip()
+            if n:
+                names.add(n)
     return names
 
 
