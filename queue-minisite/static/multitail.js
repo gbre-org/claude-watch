@@ -2108,6 +2108,20 @@
     return true;
   }
 
+  // Forget every row the pane is showing (but keep the in-progress block's
+  // element, which the next ci-status frame repaints) and accept a fresh
+  // backfill. Shared by `log-reset` and by a CI stream's reconnect.
+  function resetCiPane(pane) {
+    pane.records = [];
+    pane.chars = 0;
+    pane.ciRaw = [];
+    pane.ciHave = '';
+    pane.sawData = false;
+    pane.suppressBackfill = false;
+    pane.streamEl.textContent = '';
+    if (pane.ciLiveEl) pane.streamEl.appendChild(pane.ciLiveEl);
+  }
+
   function handlePayload(pane, payload) {
     if (payload.type === 'meta') {
       switch (payload.kind) {
@@ -2121,6 +2135,16 @@
             // (`ci-cached`) or sends log-reset + the real lines. Either way
             // the first backfill must NOT be suppressed.
             pane.ciHydrated = false;
+          } else if (pane.sawData && pane.mode === 'ci') {
+            // A CI stream that RECONNECTS cannot be resumed: every connection
+            // starts from the provider's current log with no memory of what a
+            // previous one sent, and a CI log is not append-only across
+            // connections (a job's partial text can be shown, then replaced
+            // by the finished one). Suppressing the replay kept whatever rows
+            // the old connection left, so they sat above the new connection's
+            // live block as a second, stale copy of the run. Start the pane
+            // over and take the backfill.
+            resetCiPane(pane);
           } else if (pane.sawData) pane.suppressBackfill = true;
           setPaneStatus(pane, pane.sawData ? 'live' : 'live · no output yet', 'mt-ok');
           return;
@@ -2144,12 +2168,7 @@
         case 'log-reset':
           // The server's log is no longer an extension of what we showed
           // (provider rewrote it): drop the old lines, the new text follows.
-          pane.records = [];
-          pane.chars = 0;
-          pane.ciRaw = [];
-          pane.ciHave = '';
-          pane.streamEl.textContent = '';
-          if (pane.ciLiveEl) pane.streamEl.appendChild(pane.ciLiveEl);
+          resetCiPane(pane);
           return;
         case 'ci-cached':
           // Server confirmed the hydrated copy is current: nothing re-sent.
