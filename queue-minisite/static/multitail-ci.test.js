@@ -82,7 +82,7 @@ es.emit({ type: 'meta', kind: 'ci-status', ts: T0 + 5, final: false, lines: [
   '  [  >>] 2. Run suites (in_progress) since x', '  [pending] 3. Post (pending)',
   "job 'deploy' queued"] });
 const run1 = sum().textContent;
-assert('running header', /^1\/3 jobs ok · running: E2E \(step 2\/3\) · 1 pending · updated \d\d:\d\d:\d\d$/.test(run1), run1);
+assert('running header', /^1\/3 jobs ok · 1 running · 1 pending · updated \d\d:\d\d:\d\d$/.test(run1), run1);
 assert('no badge while running', pane.querySelector('.mt-ci-badge').hidden);
 assert('finished-job line in stream', lines().some((t) => t.indexOf('job A log') !== -1), lines().join('|'));
 assert('detail collapsed by default', !dets().open);
@@ -135,6 +135,51 @@ es.emit({ type: 'event', kind: 'workload_line', text: "===== job 'E2E' (id 2) fa
 es.emit({ type: 'meta', kind: 'ci-status', ts: T0 + 70, lines: [], final: true });
 assert('final failure: red failed badge', badge.textContent === 'failed' && badge.classList.contains('mt-ci-bad'), badge.className);
 assert('final failure names job', /^1\/2 jobs ok · failed: E2E · updated /.test(sum().textContent), sum().textContent);
+
+
+// --- parallel jobs: grouped body + compact header --------------------------
+es.emit({ type: 'meta', kind: 'log-reset' });
+const par = [];
+for (let i = 1; i <= 6; i++) {
+  par.push("job 'Parallel job number " + i + " with a long name' in_progress");
+  par.push('  started 2026-01-01');
+  par.push('  [  ok] 1. Checkout (success)');
+  par.push('  [  >>] 2. Step of job ' + i + ' (in_progress) since x');
+  par.push('  [pending] 3. Post of job ' + i + ' (pending)');
+}
+par.unshift("job 'queued one' queued");
+par.unshift("job 'gitea one' running", '  tail line from gitea');
+es.emit({ type: 'meta', kind: 'ci-status', ts: T0 + 80, final: false, lines: par,
+  jobs: [{ name: 'a', state: 'success' }, { name: 'b', state: 'success' }] });
+const ph = sum().textContent;
+assert('parallel header is compact', /^2\/\d+ jobs ok · 7 running · 1 pending · updated \d\d:\d\d:\d\d$/.test(ph), ph);
+assert('parallel header has no per-job clause', ph.indexOf('Parallel job') === -1 && ph.length < 70, ph);
+const groups = Array.from(stream().querySelectorAll('.mt-ci-live .mt-ci-job'));
+assert('one group per job', groups.length === 8, String(groups.length));
+const heads = groups.map((g) => g.querySelector('.mt-ci-job-head').textContent);
+assert('group header carries job name, state and step',
+  heads.indexOf('\u25B6 Parallel job number 3 with a long name \u00B7 in_progress (step 2/3)') !== -1, heads.join('|'));
+assert('running groups come first, queued last', /queued/.test(heads[7]) && !/queued/.test(heads[0]), heads.join('|'));
+assert('a step line stays inside its own job group',
+  groups[3].textContent.indexOf('Step of job 3') !== -1 && groups[3].textContent.indexOf('Step of job 4') === -1,
+  groups[3].textContent);
+assert('gitea tail lines are grouped under the job',
+  groups[0].textContent.indexOf('tail line from gitea') !== -1, groups[0].textContent);
+// stable: a second frame with the same data keeps the same order
+es.emit({ type: 'meta', kind: 'ci-status', ts: T0 + 90, final: false, lines: par, jobs: [] });
+const heads2 = Array.from(stream().querySelectorAll('.mt-ci-job-head')).map((n) => n.textContent);
+assert('group order is stable across frames', heads2.join('|') === heads.join('|'));
+// a job moving queued -> running moves up
+const par2 = par.slice();
+par2[par2.indexOf("job 'queued one' queued")] = "job 'queued one' in_progress";
+es.emit({ type: 'meta', kind: 'ci-status', ts: T0 + 95, final: false, lines: par2, jobs: [] });
+const heads3 = Array.from(stream().querySelectorAll('.mt-ci-job-head')).map((n) => n.textContent);
+assert('no queued group left after it starts', !heads3.some((t) => /queued$/.test(t)) && heads3.length === 8, heads3.join('|'));
+dets().open = true;
+const dt2 = pane.querySelector('.mt-ci-detail').textContent;
+assert('dropdown lists running jobs first with step', /^\[in_progress\] gitea one|^\[running\] gitea one/.test(dt2) &&
+  dt2.indexOf('Parallel job number 2 with a long name (step 2/3)') !== -1, dt2);
+dets().open = false;
 
 if (failures) { console.error(failures + ' failure(s)'); process.exit(1); }
 console.log('all multitail-ci checks passed');
