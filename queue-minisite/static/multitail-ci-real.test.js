@@ -79,7 +79,7 @@ es.emit({ type: 'meta', kind: 'stream-start', mode: 'ci', label: 'q-ci' });
 assert('fixture has 6 finished jobs', jobs.length === 6, String(jobs.length));
 es.emit({ type: 'meta', kind: 'ci-status', ts: 1, final: false, lines: statusLines, jobs,
   url: 'https://github.com/o/r/actions/runs/1', provider_label: 'GitHub Actions' });
-assert('header counts jobs', /^6\/7 jobs ok · running: Container shell \+ shim tests \(step 42\/45\) · updated \d\d:\d\d:\d\d$/.test(text()), text());
+assert('header counts jobs', /^6\/7 jobs ok · 1 running · updated \d\d:\d\d:\d\d$/.test(text()), text());
 dets().open = true;
 assert('expand view lists jobs, not the build log', detail().length > 0 && detail().indexOf('E2E Tests') !== -1 &&
   detail().indexOf('42. Run session-task Python tests') === -1, detail());

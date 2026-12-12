@@ -1891,6 +1891,35 @@
   // only.
   const CI_OK = { success: 1, skipped: 1, neutral: 1 };
   const CI_RUNNING = { in_progress: 1, running: 1 };
+  // The volatile block is `job 'NAME' STATE` headers each followed by that
+  // job's step lines (GitHub) or log tail (Gitea). Split it per job, keeping
+  // each job's raw lines. Lines before any header (should not happen) land in
+  // a nameless group so nothing is dropped.
+  function ciParseOpen(lines) {
+    const open = [];
+    let cur = null;
+    for (const ln of (Array.isArray(lines) ? lines : [])) {
+      const m = /^job '(.*)' (\S+)(?: \((.*)\))?\s*$/.exec(ln);
+      if (m) { cur = { name: m[1], state: m[2], steps: [], lines: [] }; open.push(cur); continue; }
+      if (!cur) { cur = { name: '', state: '', steps: [], lines: [] }; open.push(cur); }
+      cur.lines.push(ln);
+      const st = /^\s*\[\s*(\S+)\]\s+(\d+)\.\s/.exec(ln);
+      if (st) cur.steps.push({ mark: st[1], n: +st[2] });
+    }
+    return open;
+  }
+  // Running jobs first, then everything else, original order kept inside each
+  // rank (Array.prototype.sort is stable), so groups do not shuffle per frame.
+  function ciOrderOpen(open) {
+    const rank = (j) => (CI_RUNNING[j.state] ? 0 : 1);
+    return open.map((j, i) => ({ j, i }))
+      .sort((a, b) => (rank(a.j) - rank(b.j)) || (a.i - b.i)).map((x) => x.j);
+  }
+  function ciStepText(j) {
+    const at = j.steps.filter((s) => s.mark === '>>')[0];
+    return (at && j.steps.length) ? 'step ' + at.n + '/' + j.steps.length : '';
+  }
+
   function ciSummarize(pane, payload) {
     const done = [];
     const seen = {};
@@ -1905,14 +1934,7 @@
         seen[j.name] = 1; done.push({ name: j.name, state: String(j.state || '') });
       }
     }
-    const open = [];
-    let cur = null;
-    for (const ln of (Array.isArray(payload.lines) ? payload.lines : [])) {
-      const m = /^job '(.*)' (\S+)(?: \((.*)\))?\s*$/.exec(ln);
-      if (m) { cur = { name: m[1], state: m[2], steps: [] }; open.push(cur); continue; }
-      const st = /^\s*\[\s*(\S+)\]\s+(\d+)\.\s/.exec(ln);
-      if (st && cur) cur.steps.push({ mark: st[1], n: +st[2] });
-    }
+    const open = ciParseOpen(payload.lines);
     const jobs = done.slice();
     for (const o of open) if (!seen[o.name]) jobs.push(o);
     const ok = jobs.filter((j) => CI_OK[j.state]).length;
@@ -1939,11 +1961,22 @@
     // would drop the invisible ESC byte and print the rest as `[32m`. It goes
     // through the same ansi.js renderer as every other log row.
     pane.ciLiveEl.textContent = '';
-    lines.forEach((ln, i) => {
-      if (i) pane.ciLiveEl.appendChild(document.createTextNode('\n'));
-      setLineText(pane.ciLiveEl.appendChild(el('span', 'mt-ci-live-line')),
-        String(ln), lineCharLimit());
-    });
+    // One labelled group per job (name + state), running jobs first, so the
+    // step lines of parallel jobs are never interleaved unlabelled.
+    for (const j of ciOrderOpen(ciParseOpen(lines))) {
+      const grp = pane.ciLiveEl.appendChild(el('div', 'mt-ci-job mt-ci-job-' +
+        (CI_RUNNING[j.state] ? 'running' : 'other')));
+      if (j.name) {
+        const stepTxt = ciStepText(j);
+        grp.appendChild(el('div', 'mt-ci-job-head')).textContent =
+          (CI_RUNNING[j.state] ? '\u25B6 ' : '\u25CB ') + j.name + ' \u00B7 ' + j.state +
+          (stepTxt ? ' (' + stepTxt + ')' : '');
+      }
+      for (const ln of j.lines) {
+        setLineText(grp.appendChild(el('div', 'mt-ci-live-line')),
+          String(ln), lineCharLimit());
+      }
+    }
     pane.streamEl.appendChild(pane.ciLiveEl);   // (re)appending moves it last
     if (pane.autoscroll) pane.streamEl.scrollTop = pane.streamEl.scrollHeight;
   }
@@ -1959,12 +1992,9 @@
       if (sum.failed.length) parts.push('failed: ' + sum.failed.map((j) => j.name).join(', '));
     } else {
       if (sum.failed.length) parts.push('failed: ' + sum.failed.map((j) => j.name).join(', '));
-      for (const r of sum.running) {
-        const total = r.steps.length;
-        const at = r.steps.filter((s) => s.mark === '>>')[0];
-        parts.push('running: ' + r.name +
-          (at && total ? ' (step ' + at.n + '/' + total + ')' : ''));
-      }
+      // Compact: a count, never one clause per job (six parallel jobs made a
+      // run-on line). Per-job detail is in the grouped body and the dropdown.
+      if (sum.running.length) parts.push(sum.running.length + ' running');
       if (sum.pending.length) parts.push(sum.pending.length + ' pending');
     }
     if (!sum.jobs.length && !payload.final) {
@@ -1973,6 +2003,7 @@
     }
     parts.push('updated ' + stamp);
     box.textContent = parts.join(' · ');
+    box.title = box.textContent;
     const badge = pane.ciBadgeEl;
     if (payload.final) {
       const bad = sum.failed.length > 0;
@@ -1986,7 +2017,11 @@
     // The in-progress step/log block is the BUILD LOG and belongs in the main
     // log view (the stream), painted here.
     paintCiLive(pane, payload);
-    const detail = sum.jobs.map((j) => '[' + (CI_OK[j.state] ? ' ok' : j.state) + '] ' + j.name);
+    const detail = ciOrderOpen(sum.jobs.map((j) => {
+      const o = sum.open.filter((x) => x.name === j.name)[0];
+      return o || { name: j.name, state: j.state, steps: [], lines: [] };
+    })).map((j) => '[' + (CI_OK[j.state] ? ' ok' : j.state) + '] ' + j.name +
+      (CI_RUNNING[j.state] && ciStepText(j) ? ' (' + ciStepText(j) + ')' : ''));
     if (!detail.length) {
       detail.push(payload.final ? 'Run complete (no job details available).'
         : 'Waiting for job details from ' + (payload.provider_label || 'CI') + '.');
