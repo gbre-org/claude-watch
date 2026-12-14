@@ -145,7 +145,7 @@ pub fn seconds_since_fire(kind: ReminderType) -> Option<f64> {
 /// because a hook-fired reminder is still within the grace window.
 ///
 /// `grace_secs` is how long after a hook fire we defer to Claude's own
-/// self-action (e.g. `/clear`, `/restart`). If the reminder fired within
+/// self-action (e.g. `/clear`, `/cw-restart`). If the reminder fired within
 /// that window, the daemon holds off; otherwise the fallback proceeds.
 pub fn should_defer_to_hook(kind: ReminderType, grace_secs: f64) -> bool {
     match seconds_since_fire(kind) {

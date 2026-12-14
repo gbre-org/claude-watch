@@ -194,7 +194,7 @@ async fn handle_version_update(hook_event: Option<&str>) -> serde_json::Value {
 
     let text = format!(
         "[claude-watch] A newer Claude Code is installed: {} -> {}. \
-         Run `/restart` (or exit and re-launch) to pick it up. The daemon \
+         Run `/cw-restart` (or exit and re-launch) to pick it up. The daemon \
          will fall back to `claude update` if the mismatch persists.",
         running, installed,
     );

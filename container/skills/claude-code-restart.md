@@ -6,7 +6,7 @@ Restart the in-container Claude Code process to pick up a new binary version. Th
 
 **This rolls the Claude Code binary only — NOT the container.** It does NOT re-run `entrypoint.sh`, does NOT re-seed obligations, does NOT pick up new bind-mounts / changed entrypoint-time env vars / freshly-baked skills. For an actual CONTAINER restart (re-run entrypoint, re-seed obligations, pick up a rebuilt image), use the sibling `/claude-container:restart-container` skill instead.
 
-This is the container equivalent of the host's `/restart` skill. The host invokes `claude-watch update --force` against the systemd-managed daemon; the container invokes [`cwsr`](https://github.com/gbre-org/claude-watch/blob/main/container/bin/cwsr), the in-container self-restart helper, which `npm install -g`s the new claude version and uses `tmux respawn-pane -k` to roll the inner process. (The backing tool is still named `cwsr` — only this skill's label changed from `/claude-container:restart` to `/claude-container:claude-code-restart`, to make clear it rolls Claude Code, not the container.)
+This is the container equivalent of the host's `/cw-restart` skill. The host invokes `claude-watch update --force` against the systemd-managed daemon; the container invokes [`cwsr`](https://github.com/gbre-org/claude-watch/blob/main/container/bin/cwsr), the in-container self-restart helper, which `npm install -g`s the new claude version and uses `tmux respawn-pane -k` to roll the inner process. (The backing tool is still named `cwsr` — only this skill's label changed from `/claude-container:restart` to `/claude-container:claude-code-restart`, to make clear it rolls Claude Code, not the container.)
 
 ## Steps
 

@@ -274,7 +274,7 @@ claude-watch ships a **hybrid model** that pairs conversational reminders
 
   | Hook | When | Reminder |
   |---|---|---|
-  | `SessionStart` (`startup\|resume`) | new Claude Code version installed | "Version X → Y available, run /restart" |
+  | `SessionStart` (`startup\|resume`) | new Claude Code version installed | "Version X → Y available, run /cw-restart" |
   | `Stop` | context usage > 80% | "Context at N%, consider /clear" |
   | `PreCompact` (`auto`) | auto-compaction is about to run | blocks, suggests /clear |
 

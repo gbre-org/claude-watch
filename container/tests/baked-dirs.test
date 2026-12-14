@@ -11,7 +11,7 @@ the convention holds at commit-time:
      in the repo.
   2. Each dir has a non-empty README.md.
   3. container/skills/claude-code-restart.md exists, references `cwsr` (the
-     in-container self-restart binary; the host's /restart skill calls
+     in-container self-restart binary; the host's /cw-restart skill calls
      `claude-watch update --force` against systemd, the container variant
      calls cwsr against tmux to roll the inner Claude Code process — NOT
      the container).
@@ -123,7 +123,7 @@ if restart.is_file():
         f"backing tool — it's the container counterpart to the host's "
         f"`claude-watch update --force` invocation.",
     )
-    # The host's /restart skill description is "Restart the Claude Code
+    # The host's /cw-restart skill description is "Restart the Claude Code
     # process to pick up a new binary version" — the container variant
     # mirrors that intent. Sanity-check the opening line carries the
     # same idea so operators aren't confused about scope.

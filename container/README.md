@@ -441,7 +441,7 @@ plugin loader treats the baked dir as a real plugin.
 **Currently shipping:**
 
 - Skills: [`claude-code-restart`](skills/claude-code-restart.md) (mirrors
-  the host's `/restart` but invokes the in-container `cwsr` instead of
+  the host's `/cw-restart` but invokes the in-container `cwsr` instead of
   `claude-watch update --force` — it rolls the inner Claude Code process
   only, NOT the container);
   [`restart-container`](skills/restart-container.md) (restarts the whole
