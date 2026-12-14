@@ -3150,18 +3150,6 @@ pub(crate) fn check_claude_running(pane_output: &str) -> bool {
     true
 }
 
-/// Wait for Claude Code to exit (shell prompt appears). Returns true if exited within timeout.
-pub async fn wait_for_exit(pane: &str, timeout_secs: u64) -> bool {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if !is_claude_running(pane).await {
-            return true;
-        }
-        sleep(std::time::Duration::from_secs(1)).await;
-    }
-    false
-}
-
 /// Check if the actual Claude binary (not a wrapper script) is running under a pane's process tree.
 ///
 /// Walks /proc looking for an exe under the native versioned-symlink layout
