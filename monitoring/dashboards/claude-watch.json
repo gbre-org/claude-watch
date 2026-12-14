@@ -1524,7 +1524,7 @@
       "id": 22,
       "title": "Fallback Injections by Type (rate / 5m)",
       "type": "timeseries",
-      "description": "Rate of daemon-driven fallback injections. When nonzero, Claude ignored the corresponding reminder and the daemon had to intervene (force /clear or /restart).",
+      "description": "Rate of daemon-driven fallback injections. When nonzero, Claude ignored the corresponding reminder and the daemon had to intervene (force /clear or /cw-restart).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1639,7 +1639,7 @@
       "id": 24,
       "title": "Reminder→Action Latency (avg)",
       "type": "timeseries",
-      "description": "Average time from reminder fire to Claude action (self-/clear or /restart), split by type. Computed as sum/count since the exporter ships counter pairs rather than a true histogram -- this is an AVERAGE, not a real quantile. Samples only when Claude acted within 1h (context) / 6h (version).",
+      "description": "Average time from reminder fire to Claude action (self-/clear or /cw-restart), split by type. Computed as sum/count since the exporter ships counter pairs rather than a true histogram -- this is an AVERAGE, not a real quantile. Samples only when Claude acted within 1h (context) / 6h (version).",
       "gridPos": {
         "h": 8,
         "w": 12,

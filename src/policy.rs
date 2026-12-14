@@ -5669,14 +5669,14 @@ pub async fn check_auto_update(config: &Config, state: &mut State, pane: &str) {
     if running == installed {
         state.last_update_check = Some(now.to_rfc3339());
         debug!(running = %running, installed = %installed, "versions match, no update needed");
-        // Claude Code picked up the new binary (either via /restart after the
+        // Claude Code picked up the new binary (either via /cw-restart after the
         // hook reminder or via the previous fallback). Record the latency.
         record_reminder_latency_if_recent(ReminderType::VersionUpdate, state, false);
         return;
     }
 
     // Hybrid gate: if the version_update hook fired recently, give Claude
-    // a grace window to `/restart` on its own before falling back to the
+    // a grace window to `/cw-restart` on its own before falling back to the
     // heavy-handed `claude update` injection.
     if config.hybrid.enabled
         && should_defer_to_hook(

@@ -33,7 +33,7 @@ reminder type:
 
 | Hook event | Matcher | Fires when | Injects |
 |---|---|---|---|
-| `SessionStart` | `startup\|resume` | Installed Claude Code is newer than running | "Version X → Y available, run `/restart`" |
+| `SessionStart` | `startup\|resume` | Installed Claude Code is newer than running | "Version X → Y available, run `/cw-restart`" |
 | `Stop` | (none) | Context usage > 80% | "Context at N%, consider `/clear`" |
 | `PreCompact` | `auto` | Auto-compaction is about to run | Blocks and suggests `/clear` instead |
 
