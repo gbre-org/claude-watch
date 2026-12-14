@@ -6367,6 +6367,48 @@ fn exit_modal_action(pane_output: &str) -> ExitModalAction {
     ExitModalAction::None
 }
 
+/// Pure: may the auto-update inject `/exit` now? Only when the pane is idle —
+/// a `/exit` typed during an active turn is queued by Claude Code and fires
+/// after the daemon has given up watching.
+fn exit_inject_allowed(activity: &tmux::ClaudeActivity) -> bool {
+    matches!(activity, tmux::ClaudeActivity::Idle)
+}
+
+/// Wait for Claude Code to exit, answering the "Background work is running"
+/// dialog if it shows up AT ANY POINT in the window.
+///
+/// The dialog is not guaranteed to be on screen within the few seconds after
+/// the `/exit` inject: when the main loop is mid-turn the `/exit` is queued and
+/// only runs (and renders the dialog) once the turn ends. Polling the dialog
+/// only right after the inject then misses it, the wait times out, and the
+/// pane is left parked on "Exit anyway".
+async fn wait_for_exit_confirming_dialog(pane: &str, timeout_secs: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut last_enter: Option<tokio::time::Instant> = None;
+    while tokio::time::Instant::now() < deadline {
+        if !tmux::is_claude_running(pane).await {
+            return true;
+        }
+        let recently_confirmed = last_enter
+            .map(|t| t.elapsed() < std::time::Duration::from_secs(4))
+            .unwrap_or(false);
+        if !recently_confirmed {
+            if let Some(out) = tmux::capture_pane(pane).await {
+                if exit_modal_action(&out) == ExitModalAction::ConfirmBackgroundWorkExit {
+                    info!(
+                        "auto-update: exit dialog appeared while waiting, sending Enter \
+                         to select 'Exit anyway'"
+                    );
+                    tmux::send_keys(pane, &["Enter"]).await;
+                    last_enter = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    false
+}
+
 /// Execute the auto-update sequence: interrupt → /exit → wait → relaunch → resume.
 async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, config: &Config) {
     // Before anything else: record the Bypass-Permissions acceptance in
@@ -6473,6 +6515,27 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     // would hold the updater indefinitely). If neither dialog ever shows (host
     // with a pre-2.1.x claude), both polls are no-ops and this behaves exactly
     // like the original single inject.
+    // Never queue a `/exit` behind an active turn. Claude Code holds a slash
+    // command typed mid-turn in its input queue and runs it when the turn
+    // ends — long after the exit wait below has timed out and the daemon has
+    // stopped watching, so the "Exit anyway" dialog would render unattended and
+    // a later inject's Enter would confirm it. If the pane is not idle right
+    // before the inject, abort this attempt; the update retries on its normal
+    // cooldown once the loop is idle.
+    let activity = tmux::get_activity(pane).await;
+    if !exit_inject_allowed(&activity) {
+        warn!(
+            ?activity,
+            "auto-update: main loop is not idle — NOT injecting /exit (it would queue behind \
+             the active turn and fire unattended); will retry on the next cycle"
+        );
+        write_jsonl_log(
+            &config.general.log_file,
+            "auto_update_deferred",
+            serde_json::json!({"reason": "not_idle"}),
+        );
+        return;
+    }
     const EXIT_INJECT_ATTEMPTS: u32 = 2;
     for attempt in 1..=EXIT_INJECT_ATTEMPTS {
         info!(attempt, "auto-update: injecting /exit...");
@@ -6528,8 +6591,18 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
 
     // Step 3: Wait for Claude to exit
     info!("auto-update: waiting for Claude Code to exit...");
-    if !tmux::wait_for_exit(pane, 45).await {
+    if !wait_for_exit_confirming_dialog(pane, 45).await {
         warn!("auto-update: Claude Code did not exit within 45s, aborting");
+        // Do not strand the pane on the exit-confirmation dialog: its default
+        // option is "Exit anyway", so a later unrelated inject (watcher-down
+        // restart prompt ending in Enter) could silently exit Claude Code and
+        // kill every background agent. Escape = "Stay".
+        if let Some(out) = tmux::capture_pane(pane).await {
+            if exit_modal_action(&out) == ExitModalAction::ConfirmBackgroundWorkExit {
+                warn!("auto-update: abandoning exit — dismissing the exit dialog with Escape");
+                tmux::send_keys(pane, &["Escape"]).await;
+            }
+        }
         write_jsonl_log(
             &config.general.log_file,
             "auto_update_failed",
@@ -10395,6 +10468,12 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_inject_only_when_idle() {
+        assert!(exit_inject_allowed(&tmux::ClaudeActivity::Idle));
+        assert!(!exit_inject_allowed(&tmux::ClaudeActivity::Thinking));
+        assert!(!exit_inject_allowed(&tmux::ClaudeActivity::ToolRunning));
+    }
 
     #[test]
     fn dead_session_decision_matrix() {
