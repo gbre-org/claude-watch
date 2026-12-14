@@ -6367,6 +6367,13 @@ fn exit_modal_action(pane_output: &str) -> ExitModalAction {
     ExitModalAction::None
 }
 
+/// Pure: may the auto-update inject `/exit` now? Only when the pane is idle —
+/// a `/exit` typed during an active turn is queued by Claude Code and fires
+/// after the daemon has given up watching.
+fn exit_inject_allowed(activity: &tmux::ClaudeActivity) -> bool {
+    matches!(activity, tmux::ClaudeActivity::Idle)
+}
+
 /// Wait for Claude Code to exit, answering the "Background work is running"
 /// dialog if it shows up AT ANY POINT in the window.
 ///
@@ -6508,6 +6515,27 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     // would hold the updater indefinitely). If neither dialog ever shows (host
     // with a pre-2.1.x claude), both polls are no-ops and this behaves exactly
     // like the original single inject.
+    // Never queue a `/exit` behind an active turn. Claude Code holds a slash
+    // command typed mid-turn in its input queue and runs it when the turn
+    // ends — long after the exit wait below has timed out and the daemon has
+    // stopped watching, so the "Exit anyway" dialog would render unattended and
+    // a later inject's Enter would confirm it. If the pane is not idle right
+    // before the inject, abort this attempt; the update retries on its normal
+    // cooldown once the loop is idle.
+    let activity = tmux::get_activity(pane).await;
+    if !exit_inject_allowed(&activity) {
+        warn!(
+            ?activity,
+            "auto-update: main loop is not idle — NOT injecting /exit (it would queue behind \
+             the active turn and fire unattended); will retry on the next cycle"
+        );
+        write_jsonl_log(
+            &config.general.log_file,
+            "auto_update_deferred",
+            serde_json::json!({"reason": "not_idle"}),
+        );
+        return;
+    }
     const EXIT_INJECT_ATTEMPTS: u32 = 2;
     for attempt in 1..=EXIT_INJECT_ATTEMPTS {
         info!(attempt, "auto-update: injecting /exit...");
@@ -10440,6 +10468,12 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_inject_only_when_idle() {
+        assert!(exit_inject_allowed(&tmux::ClaudeActivity::Idle));
+        assert!(!exit_inject_allowed(&tmux::ClaudeActivity::Thinking));
+        assert!(!exit_inject_allowed(&tmux::ClaudeActivity::ToolRunning));
+    }
 
     #[test]
     fn dead_session_decision_matrix() {
