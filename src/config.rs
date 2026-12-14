@@ -21,6 +21,10 @@ pub struct Config {
     pub context_monitor: ContextMonitorConfig,
     #[serde(default)]
     pub auto_update: AutoUpdateConfig,
+    /// Relaunch the main loop when its tmux session or Claude process is gone
+    /// entirely (nothing left for `[dead_process]` to inspect). Default off.
+    #[serde(default)]
+    pub dead_session: DeadSessionConfig,
     #[serde(default)]
     pub reauth: ReauthConfig,
     /// Auto-demote the main loop's model when the account runs out of usage
@@ -953,6 +957,46 @@ fn default_watcher_clean_exit_grace_secs() -> u64 {
     // 600s absorbs a busy-but-alive loop's restart latency and aligns with the
     // heartbeat-stale window so a genuinely dead session is still caught.
     600
+}
+
+/// Recovery for "the whole main-loop session vanished" (the tmux server was
+/// killed, the pane was destroyed, or a bare shell squats on the session name).
+/// `[dead_process]` only fires while a pane with the Claude status bar still
+/// exists; when the session itself is gone the status read is `None` and
+/// nothing relaunched Claude (incident 2026-12-14: a stray `pkill -f x` from a
+/// sub-agent killed the tmux server and the console container's
+/// `new-session -A` then created an empty session of the same name).
+#[derive(Debug, Deserialize, Clone)]
+pub struct DeadSessionConfig {
+    /// Default false: opt in per host.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Seconds the main loop must be continuously gone before relaunching.
+    /// Must exceed a planned restart (self-clear, auto-update, `dashboard`
+    /// re-create) so those are never raced. Default: 120.
+    #[serde(default = "default_dead_session_grace_secs")]
+    pub grace_secs: u64,
+    /// Minimum seconds between two recoveries. Default: 600.
+    #[serde(default = "default_dead_session_cooldown_secs")]
+    pub cooldown_secs: u64,
+}
+
+fn default_dead_session_grace_secs() -> u64 {
+    120
+}
+
+fn default_dead_session_cooldown_secs() -> u64 {
+    600
+}
+
+impl Default for DeadSessionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            grace_secs: default_dead_session_grace_secs(),
+            cooldown_secs: default_dead_session_cooldown_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -3681,6 +3725,17 @@ cooldown = 300
         // No [auto_update] section => relaunch_command defaults empty (host
         // /exit path); containers opt in via their config.toml.
         assert!(config.auto_update.relaunch_command.is_empty());
+    }
+
+    #[test]
+    fn test_dead_session_defaults_off() {
+        let d = DeadSessionConfig::default();
+        assert!(!d.enabled);
+        assert_eq!(d.grace_secs, 120);
+        assert_eq!(d.cooldown_secs, 600);
+        let parsed: DeadSessionConfig = toml::from_str("enabled = true").unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.grace_secs, 120);
     }
 
     #[test]
