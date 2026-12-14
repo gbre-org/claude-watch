@@ -289,6 +289,13 @@ pub struct State {
     /// canonical per-interrupt counter name.
     #[serde(default)]
     pub restart_claude_interrupts_total: u64,
+    /// RFC3339 time the main loop was first observed gone (no session, or a
+    /// bare shell, and no Claude process). Cleared once it is back.
+    #[serde(default)]
+    pub main_loop_gone_since: Option<String>,
+    /// RFC3339 time of the last dead-session recovery (cooldown gate).
+    #[serde(default)]
+    pub last_dead_session_recovery: Option<String>,
     /// Count of context-clear fallback injections (daemon injected `/clear`
     /// because the context_high hook fire was stale or absent).
     #[serde(default)]

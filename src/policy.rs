@@ -1293,6 +1293,155 @@ fn record_reminder_latency_if_recent(kind: ReminderType, state: &mut State, shor
     }
 }
 
+/// Verdict of [`dead_session_decision`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum DeadSessionVerdict {
+    /// Main loop is present (or a Claude process still exists): reset the clock.
+    Healthy,
+    /// Gone, but not for `grace_secs` yet (or first sighting): keep waiting.
+    Waiting,
+    /// Gone past the grace window but inside the recovery cooldown.
+    CoolingDown,
+    /// Relaunch now.
+    Recover,
+}
+
+/// Pure decision for "the whole main-loop session vanished". `gone` = no
+/// dashboard pane, or its pane is a bare shell, AND no Claude process runs.
+/// `gone_for_secs` = age of `main_loop_gone_since` (None on the first sighting).
+pub(crate) fn dead_session_decision(
+    gone: bool,
+    gone_for_secs: Option<f64>,
+    since_last_recovery_secs: Option<f64>,
+    grace_secs: u64,
+    cooldown_secs: u64,
+) -> DeadSessionVerdict {
+    if !gone {
+        return DeadSessionVerdict::Healthy;
+    }
+    match gone_for_secs {
+        Some(age) if age >= grace_secs as f64 => {}
+        _ => return DeadSessionVerdict::Waiting,
+    }
+    if since_last_recovery_secs.is_some_and(|e| e < cooldown_secs as f64) {
+        return DeadSessionVerdict::CoolingDown;
+    }
+    DeadSessionVerdict::Recover
+}
+
+/// Relaunch Claude when the tmux session / pane is gone, or only an empty
+/// shell is left under the dashboard session name. `dashboard_pane` is what
+/// `find_dashboard_pane` returned (None = session absent).
+async fn handle_main_loop_gone(
+    config: &Config,
+    state: &mut State,
+    dashboard_pane: Option<&str>,
+    now: &str,
+) {
+    let shell_only = match dashboard_pane {
+        Some(p) => tmux::is_shell_prompt(p).await,
+        None => true,
+    };
+    let claude_alive = !crate::agent::find_claude_pids().is_empty();
+    let gone = shell_only && !claude_alive;
+
+    let gone_for = state
+        .main_loop_gone_since
+        .as_deref()
+        .and_then(elapsed_since);
+    let since_recovery = state
+        .last_dead_session_recovery
+        .as_deref()
+        .and_then(elapsed_since);
+    let verdict = dead_session_decision(
+        gone,
+        gone_for,
+        since_recovery,
+        config.dead_session.grace_secs,
+        config.dead_session.cooldown_secs,
+    );
+    match verdict {
+        DeadSessionVerdict::Healthy => {
+            state.main_loop_gone_since = None;
+            return;
+        }
+        DeadSessionVerdict::Waiting => {
+            if state.main_loop_gone_since.is_none() {
+                warn!("main loop gone (no session / bare shell, no claude process) -- grace window started");
+                state.main_loop_gone_since = Some(now.to_string());
+            }
+            return;
+        }
+        DeadSessionVerdict::CoolingDown => {
+            debug!("main loop gone but dead-session recovery cooling down");
+            return;
+        }
+        DeadSessionVerdict::Recover => {}
+    }
+
+    let session = config.tmux.dashboard_session.as_str();
+    let pane = match dashboard_pane {
+        Some(p) => p.to_string(),
+        None => {
+            if session.is_empty() {
+                warn!("main loop gone but tmux.dashboard_session is unset -- cannot recreate the session");
+                return;
+            }
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+            let (_, ok) = crate::cmd::run_cmd_any(
+                &[
+                    "tmux",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    session,
+                    "-n",
+                    "main",
+                    "-c",
+                    &home,
+                ],
+                10,
+            )
+            .await;
+            if !ok {
+                warn!(session, "dead-session recovery: tmux new-session failed");
+                return;
+            }
+            let target = format!("{session}:0.0");
+            let (id, ok) = crate::cmd::run_cmd_any(
+                &["tmux", "display-message", "-t", &target, "-p", "#{pane_id}"],
+                5,
+            )
+            .await;
+            let id = id.trim().to_string();
+            if !ok || id.is_empty() {
+                warn!(
+                    session,
+                    "dead-session recovery: could not resolve the new pane id"
+                );
+                return;
+            }
+            // Let the pane shell start before typing into it.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            id
+        }
+    };
+
+    warn!(pane = %pane, "main loop gone past grace window -- relaunching Claude Code");
+    write_jsonl_log(
+        &config.general.log_file,
+        "dead_session_recovery",
+        serde_json::json!({
+            "pane": pane,
+            "session_existed": dashboard_pane.is_some(),
+            "gone_for_secs": gone_for,
+        }),
+    );
+    restart_claude(&pane, state, &config.claude).await;
+    state.last_dead_session_recovery = Some(now.to_string());
+    state.main_loop_gone_since = None;
+}
+
 /// Restart Claude Code by writing a relaunch script and injecting it.
 async fn restart_claude(pane: &str, state: &mut State, config: &crate::config::ClaudeConfig) {
     let now = Local::now().to_rfc3339();
@@ -7505,6 +7654,10 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
             }
         }
 
+        if config.dead_session.enabled {
+            handle_main_loop_gone(config, state, fallback_pane.as_deref(), &now).await;
+        }
+
         debug!("claude-status returned None -- not running");
         write_legacy_log(
             &config.general.legacy_log_file,
@@ -10242,6 +10395,37 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dead_session_decision_matrix() {
+        use DeadSessionVerdict::*;
+        // Present -> healthy regardless of timers.
+        assert_eq!(
+            dead_session_decision(false, Some(999.0), None, 120, 600),
+            Healthy
+        );
+        // First sighting / inside grace -> waiting.
+        assert_eq!(dead_session_decision(true, None, None, 120, 600), Waiting);
+        assert_eq!(
+            dead_session_decision(true, Some(119.0), None, 120, 600),
+            Waiting
+        );
+        // Past grace, no prior recovery -> recover.
+        assert_eq!(
+            dead_session_decision(true, Some(120.0), None, 120, 600),
+            Recover
+        );
+        // Past grace but a recent recovery -> cooling down.
+        assert_eq!(
+            dead_session_decision(true, Some(300.0), Some(100.0), 120, 600),
+            CoolingDown
+        );
+        // Old recovery -> recover again.
+        assert_eq!(
+            dead_session_decision(true, Some(300.0), Some(601.0), 120, 600),
+            Recover
+        );
+    }
     use super::*;
     use crate::credentials::{AccessTokenState, CredentialExpiry};
 
