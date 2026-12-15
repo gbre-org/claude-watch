@@ -9263,7 +9263,7 @@ def cmd_queue_agent_finished(args):
                 f"reply:|event:|hostjob:|train:KIND:REF> [--done-on-success]` "
                 f"(still waiting on something)."
             ),
-            data={"queue_id": qid, "agent_id": aid,
+            data={"queue_id": qid, "agent_id": aid, "tier": "actionable",
                   "options": ["done", "wait --on"]},
             priority="normal",
         )

@@ -309,6 +309,12 @@ CLASSIFICATIONS: list[tuple[str, str, Callable[[str], bool] | None, str, str]] =
     ("queue", "queue-api-dead", None, ACTIONABLE,
         "Queue agent died on transient API 5xx; needs respawn or DM."),
 
+    # Agent exited with its queue item still running: the coordinator is
+    # gated until the loop runs `queue done` or `queue wait`.
+    ("queue", "queue-agent-finished", None, ACTIONABLE,
+        "Agent finished with an unacked queue completion; coordinator is "
+        "gated until `queue done` or `queue wait`."),
+
     # claude-watch alerts are conditionally actionable: fatal alerts
     # (context-warning / crashed-auto-restart) need an immediate
     # response; transient warnings (test-pane / cannot-interrupt) are
@@ -941,6 +947,9 @@ def _self_test() -> int:
         (("queue", "queue-done", ""), AMBIENT),
         (("queue", "queue-abandoned", ""), AMBIENT),
         (("queue", "force-start", ""), AMBIENT),
+
+        # Actionable: agent finished, completion unacked (coordinator gated).
+        (("queue", "queue-agent-finished", ""), ACTIONABLE),
 
         # Actionable: queue-quarantined needs operator attention (#8745).
         (("queue", "queue-quarantined", ""), ACTIONABLE),
