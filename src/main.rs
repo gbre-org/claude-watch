@@ -472,6 +472,11 @@ enum AutoresolveModAction {
 #[derive(Subcommand)]
 enum WorkloadAction {
     /// Start a workload in tmux
+    ///
+    /// The pane is a TTY, so pagers are neutralised: GIT_PAGER=cat
+    /// PAGER=cat MANPAGER=cat SYSTEMD_PAGER= LESS=-FRX are exported
+    /// unless already set in the caller's environment (explicit values,
+    /// even empty, win). Otherwise `git log` etc. would hang in `less`.
     Run {
         /// Short label for the workload
         label: String,
