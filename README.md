@@ -455,6 +455,15 @@ add one.
 >   caller execs — which is why [`cron.d/cw-host`](cron.d/cw-host) points at the
 >   `ExecStart` path (see [Host cron](#host-cron)).
 
+### Workload pager safety
+
+Workload panes are TTYs, so a pager-invoking command (`git log`, `git diff`,
+`systemctl status`, `man`) would open `less` and wedge the workload at
+`[running]` forever. `workload run` therefore exports `GIT_PAGER=cat`,
+`PAGER=cat`, `MANPAGER=cat`, `SYSTEMD_PAGER=` and `LESS=-FRX` into the
+command's environment, but only for variables that are unset: a value you set
+yourself (even an empty one) always wins.
+
 ### Workload pane housekeeping
 
 Finished `claude-watch workload run` panes stay in the `tasks` tmux session

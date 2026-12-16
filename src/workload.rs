@@ -1760,6 +1760,14 @@ fn build_wrapper_script(
              set -a; . \"$__f\" 2>/dev/null || true; set +a\n\
            done\n\
          fi\n\
+         # NON-INTERACTIVE PAGER DEFAULTS. The pane is a TTY, so any\n\
+         # pager-invoking command (git log/diff, systemctl status, man,\n\
+         # apt list) would open `less` and wait forever for a keypress,\n\
+         # wedging the workload at `[running]`. Default the pager vars to\n\
+         # non-interactive values; `${{VAR-default}}` (no colon) only fires\n\
+         # when the var is UNSET, so a value the caller (or the host-exec\n\
+         # env above) set -- even an empty one -- still wins.\n\
+         export GIT_PAGER=\"${{GIT_PAGER-cat}}\" PAGER=\"${{PAGER-cat}}\" MANPAGER=\"${{MANPAGER-cat}}\" SYSTEMD_PAGER=\"${{SYSTEMD_PAGER-}}\" LESS=\"${{LESS--FRX}}\"\n\
                   # Send all wrapper-side output (headers, heartbeat-related noise,\n\
          # footer) straight to {out_q}. NOTE: we deliberately do NOT pipe\n\
          # through `ts | tee` here — `ts` reads line-by-line and would\n\
@@ -6469,6 +6477,121 @@ for i in range(10): print(\"py-line-\" + str(i)); time.sleep(0.1)\n'";
         // Exit file must also exist with the user-command rc.
         let ec = std::fs::read_to_string(&exit_path).expect("read exit");
         assert_eq!(ec.trim(), "0", "expected exit 0; got {ec:?}");
+    }
+
+    /// The wrapper must default pager env vars to non-interactive values
+    /// (so `git log` etc. never block on `less` in the TTY pane) while
+    /// letting caller-set values win. Runs the real wrapper.
+    #[test]
+    fn wrapper_script_sets_noninteractive_pager_env() {
+        let run = |label: &str, cmd: &str, envs: &[(&str, &str)]| -> String {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let out_path = tmp.path().join(format!("{label}.output"));
+            let exit_path = tmp.path().join(format!("{label}.exit"));
+            let script_path = tmp.path().join(format!("{label}.sh"));
+            let script = build_wrapper_script(
+                label,
+                cmd,
+                &out_path,
+                &exit_path,
+                &tmp.path().join(format!("{label}.heartbeat")),
+                &out_path.with_extension("pgid"),
+                "/bin/true",
+                None,
+            )
+            .replace("sleep 30\n", "sleep 0\n");
+            std::fs::write(&script_path, &script).expect("write script");
+            let mut c = Command::new("bash");
+            c.arg(&script_path);
+            for k in ["GIT_PAGER", "PAGER", "MANPAGER", "SYSTEMD_PAGER", "LESS"] {
+                c.env_remove(k);
+            }
+            c.env("CW_HOST_EXEC_ENV", tmp.path().join("none"));
+            for (k, v) in envs {
+                c.env(k, v);
+            }
+            let st = c.status().expect("run wrapper");
+            assert!(st.success(), "wrapper failed: {st:?}\n{script}");
+            std::fs::read_to_string(&out_path).unwrap_or_default()
+        };
+        let probe =
+            r#"echo "PG=[$GIT_PAGER] P=[$PAGER] MP=[$MANPAGER] SP=[$SYSTEMD_PAGER] L=[$LESS]""#;
+        let out = run("pg1", probe, &[]);
+        assert!(
+            out.contains("PG=[cat] P=[cat] MP=[cat] SP=[] L=[-FRX]"),
+            "defaults missing:\n{out}"
+        );
+        let out = run("pg2", probe, &[("GIT_PAGER", "less"), ("LESS", "-R")]);
+        assert!(
+            out.contains("PG=[less] P=[cat]") && out.contains("L=[-R]"),
+            "explicit values must win:\n{out}"
+        );
+    }
+
+    /// End-to-end: `git log` under the wrapper terminates (no pager hang).
+    #[test]
+    fn wrapper_script_git_log_does_not_hang_on_pager() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let g = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                // Scrub git env leaked by an enclosing hook (pre-commit).
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .expect("git");
+            assert!(st.success());
+        };
+        g(&["init", "-q"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let out_path = tmp.path().join("gl.output");
+        let exit_path = tmp.path().join("gl.exit");
+        let script_path = tmp.path().join("gl.sh");
+        let cmd = format!(
+            "cd {} && git log --oneline",
+            shell_quote(&repo.to_string_lossy())
+        );
+        let script = build_wrapper_script(
+            "gl",
+            &cmd,
+            &out_path,
+            &exit_path,
+            &tmp.path().join("gl.heartbeat"),
+            &out_path.with_extension("pgid"),
+            "/bin/true",
+            None,
+        )
+        .replace("sleep 30\n", "sleep 0\n");
+        std::fs::write(&script_path, &script).expect("write script");
+        let mut child = Command::new("bash")
+            .arg(&script_path)
+            .env_remove("GIT_PAGER")
+            .env_remove("PAGER")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .env("CW_HOST_EXEC_ENV", tmp.path().join("none"))
+            .spawn()
+            .expect("spawn");
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().expect("wait") {
+                assert!(st.success());
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                panic!("git log hung under wrapper (pager not disabled)");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let out = std::fs::read_to_string(&out_path).unwrap_or_default();
+        assert!(out.contains("one"), "git log output missing:\n{out}");
     }
 
     /// End-to-end: a workload that emits MANY progress lines triggers
