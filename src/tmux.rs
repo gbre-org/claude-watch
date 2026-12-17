@@ -523,7 +523,7 @@ fn followed_by_numbered_options(rest: &[&str]) -> bool {
 /// The `background_work_exit_dialog_visible` /exit dialog is intentionally
 /// excluded here: it is a distinct dialog `run_auto_update` dismisses, not an
 /// AskUserQuestion, so it must not trip the ask-question stale monitor.
-pub(crate) fn blocking_question_visible(pane_output: &str) -> bool {
+pub fn blocking_question_visible(pane_output: &str) -> bool {
     let lines: Vec<&str> = pane_output.lines().collect();
     let start = if lines.len() > 25 {
         lines.len() - 25
@@ -573,17 +573,6 @@ pub(crate) fn blocking_question_visible(pane_output: &str) -> bool {
         }
     }
 
-    false
-}
-
-/// Async wrapper: capture the pane and run `blocking_question_visible`. Used
-/// by the `ask_question_monitor` so a passive FleetView / Background-tasks
-/// viewer overlay on the main pane does NOT fire a spurious
-/// `ask-question-stale` alarm. See `blocking_question_visible`.
-pub async fn is_blocking_question(pane: &str) -> bool {
-    if let Some(out) = capture_pane(pane).await {
-        return blocking_question_visible(&out);
-    }
     false
 }
 
