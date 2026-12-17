@@ -198,7 +198,7 @@ pub async fn alert(
         // so the interrupt is a no-op there. We still call interrupt_and_wait
         // because the cost is bounded and a stray Escape into a defunct pane
         // is harmless.
-        tmux::interrupt_and_wait(pane, 5).await;
+        tmux::interrupt_and_wait_with_reason(pane, 5, "stuck-state emergency alert").await;
         inject_dispatch::inject_to_agent(pane, resume_prompt).await;
     } else {
         // ROUTINE tier (KNOB #4): NO Escape blast. Queue the nudge without

@@ -80,7 +80,9 @@ pub struct ClaudeWatchAlert<'a> {
     /// Discriminator string matching the codebase alert paths:
     ///   `heartbeat-stale`, `prolonged-thinking`, `watcher-down`,
     ///   `fresh-clear-stuck`, `claude-crashed`, `auto-update-failed`,
-    ///   `auto-update-complete`, `reauth-needed`, `credits-exhausted`,
+    ///   `auto-update-complete`, `automated-interrupt` (claude-watch itself
+    ///   Escape-interrupted a non-idle pane; `stuck_reason` is the cause),
+    ///   `reauth-needed`, `credits-exhausted`,
     ///   `wedged-pane`, `permission-prompt`, `permission-prompt-denied`,
     ///   `permission-prompt-deny-failed`.
     ///

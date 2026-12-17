@@ -2129,7 +2129,12 @@ async fn check_foreground_inner(
                         // hasn't honored the interrupt by ~5s, it almost
                         // certainly won't — proceed with the inject anyway.
                         // Pre-fix: 30s, dominated perceived recovery latency.
-                        tmux::interrupt_and_wait(pane, 5).await;
+                        tmux::interrupt_and_wait_with_reason(
+                            pane,
+                            5,
+                            "prolonged-thinking recovery",
+                        )
+                        .await;
                         let msg = format!(
                                 "[CLAUDE-WATCH] Prolonged thinking detected (>{}s in thinking state, interrupt #{}). \
                                 You appear to be stuck in a long generation. If you have complex work to do, \
@@ -2217,7 +2222,12 @@ async fn check_foreground_inner(
                                 state.foreground_blocking_interrupts_total.saturating_add(1);
                             // 5s budget — see comment at the prolonged-thinking
                             // interrupt site above.
-                            tmux::interrupt_and_wait(pane, 5).await;
+                            tmux::interrupt_and_wait_with_reason(
+                                pane,
+                                5,
+                                "foreground-blocking recovery",
+                            )
+                            .await;
                             inject_dispatch::inject_to_agent(
                                 pane,
                                 &config.foreground_monitor.interrupt_message,
@@ -3063,7 +3073,7 @@ async fn inject_context_warning(pane: &str, pct: f64, compact_remaining: Option<
         context_info, grace
     );
     // 5s budget — same rationale as the other inline interrupt sites.
-    tmux::interrupt_and_wait(pane, 5).await;
+    tmux::interrupt_and_wait_with_reason(pane, 5, "context-critical forced-clear warning").await;
     inject_dispatch::inject_to_agent(pane, &msg).await;
 }
 
@@ -5553,9 +5563,10 @@ pub async fn check_update_trigger(config: &Config, state: &mut State, pane: &str
     let config = config.clone();
     let state_file = config.general.state_file.clone();
     tokio::spawn(async move {
-        run_auto_update(&pane, &running, &installed, &config).await;
+        let proceeded = run_auto_update(&pane, &running, &installed, &config).await;
         let mut st = crate::state::load_state(&state_file);
         st.update_in_progress = false;
+        apply_auto_update_outcome(&mut st, proceeded);
         crate::state::save_state(&state_file, &st);
     });
 }
@@ -5634,18 +5645,33 @@ pub async fn check_auto_update(config: &Config, state: &mut State, pane: &str) {
 
     let now = Local::now();
 
+    // A previous attempt was deferred because the main loop was mid-turn (no
+    // keys were sent). Back off, then retry once the backoff has elapsed —
+    // bypassing the check-minute + cooldown gates, which exist to space out
+    // attempts that actually interrupted.
+    let since_deferred = state
+        .last_update_deferred
+        .as_deref()
+        .and_then(elapsed_since);
+    if auto_update_deferral_backing_off(since_deferred) {
+        return;
+    }
+    let deferral_retry = auto_update_deferral_retry_due(since_deferred);
+
     // Check if we're at the configured minute of the hour
     let current_minute = now.minute();
-    if current_minute != config.auto_update.check_minute {
+    if current_minute != config.auto_update.check_minute && !deferral_retry {
         return;
     }
 
     // Check cooldown since last attempt
-    if let Some(ref last_attempt) = state.last_update_attempt {
-        if let Some(elapsed) = elapsed_since(last_attempt) {
-            let cooldown_secs = config.auto_update.cooldown_hours * 3600;
-            if elapsed < cooldown_secs as f64 {
-                return;
+    if !deferral_retry {
+        if let Some(ref last_attempt) = state.last_update_attempt {
+            if let Some(elapsed) = elapsed_since(last_attempt) {
+                let cooldown_secs = config.auto_update.cooldown_hours * 3600;
+                if elapsed < cooldown_secs as f64 {
+                    return;
+                }
             }
         }
     }
@@ -5732,10 +5758,11 @@ pub async fn check_auto_update(config: &Config, state: &mut State, pane: &str) {
     let config = config.clone();
     let state_file = config.general.state_file.clone();
     tokio::spawn(async move {
-        run_auto_update(&pane, &running, &installed, &config).await;
+        let proceeded = run_auto_update(&pane, &running, &installed, &config).await;
         // Clear update_in_progress in state file
         let mut st = crate::state::load_state(&state_file);
         st.update_in_progress = false;
+        apply_auto_update_outcome(&mut st, proceeded);
         crate::state::save_state(&state_file, &st);
     });
 }
@@ -6374,6 +6401,40 @@ fn exit_inject_allowed(activity: &tmux::ClaudeActivity) -> bool {
     matches!(activity, tmux::ClaudeActivity::Idle)
 }
 
+/// Seconds to wait after a not-idle deferral before the scheduler retries an
+/// auto-update (the normal `check_minute` + cooldown gate is bypassed for the
+/// retry so the update lands soon after the turn ends, instead of an hour later).
+const AUTO_UPDATE_DEFER_BACKOFF_SECS: f64 = 300.0;
+
+/// Pure: may the auto-update interrupt the pane at all? An update must never
+/// cancel a live turn, so it proceeds only when the pane is already idle.
+fn auto_update_may_interrupt(activity: &tmux::ClaudeActivity) -> bool {
+    exit_inject_allowed(activity)
+}
+
+/// Record the outcome of a `run_auto_update` call. A deferral (no keys sent)
+/// stamps `last_update_deferred` so the scheduler can retry after the backoff;
+/// a real run clears it.
+fn apply_auto_update_outcome(st: &mut crate::state::State, proceeded: bool) {
+    st.last_update_deferred = if proceeded {
+        None
+    } else {
+        Some(chrono::Local::now().to_rfc3339())
+    };
+}
+
+/// Pure: has a previous not-idle deferral's backoff elapsed? `None` = no
+/// pending deferral (so there is no retry due); `Some(elapsed)` = seconds since
+/// the deferral.
+fn auto_update_deferral_retry_due(since_deferred: Option<f64>) -> bool {
+    matches!(since_deferred, Some(e) if e >= AUTO_UPDATE_DEFER_BACKOFF_SECS)
+}
+
+/// Pure: is a deferral still inside its backoff window (do not retry yet)?
+fn auto_update_deferral_backing_off(since_deferred: Option<f64>) -> bool {
+    matches!(since_deferred, Some(e) if e < AUTO_UPDATE_DEFER_BACKOFF_SECS)
+}
+
 /// Wait for Claude Code to exit, answering the "Background work is running"
 /// dialog if it shows up AT ANY POINT in the window.
 ///
@@ -6410,7 +6471,33 @@ async fn wait_for_exit_confirming_dialog(pane: &str, timeout_secs: u64) -> bool 
 }
 
 /// Execute the auto-update sequence: interrupt → /exit → wait → relaunch → resume.
-async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, config: &Config) {
+///
+/// Returns `false` (having sent NO keys to the pane) when the main loop is
+/// mid-turn and the update was deferred; `true` otherwise.
+async fn run_auto_update(
+    pane: &str,
+    old_version: &str,
+    new_version: &str,
+    config: &Config,
+) -> bool {
+    // Step 0: gate BEFORE any keystroke. The Escape blast in Step 1 would
+    // cancel a live turn, and the later `exit_inject_allowed` check would then
+    // abandon the update anyway — an interrupt for nothing, repeated every
+    // release. A non-idle pane defers the whole update instead.
+    let pre_activity = tmux::get_activity(pane).await;
+    if !auto_update_may_interrupt(&pre_activity) {
+        info!(
+            ?pre_activity,
+            "auto-update: main loop is not idle — deferring BEFORE any interrupt (no keys sent)"
+        );
+        write_jsonl_log(
+            &config.general.log_file,
+            "auto_update_deferred",
+            serde_json::json!({"reason": "not_idle", "stage": "pre_interrupt"}),
+        );
+        return false;
+    }
+
     // Before anything else: record the Bypass-Permissions acceptance in
     // settings so the relaunched process (every relaunch path below passes
     // `--dangerously-skip-permissions`) never renders the consent dialog.
@@ -6428,7 +6515,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     // a rare path so we're a bit more patient than the inline interrupt
     // sites (5s), but still bounded so a stuck pane doesn't pin the
     // updater for half a minute.
-    if tmux::interrupt_and_wait(pane, 10).await {
+    if tmux::interrupt_and_wait_with_reason(pane, 10, "auto-update").await {
         info!("auto-update: Claude Code is idle");
     } else {
         warn!("auto-update: could not confirm idle after 10s, proceeding anyway");
@@ -6458,7 +6545,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     // respawn picks it up.
     if !config.auto_update.relaunch_command.is_empty() {
         run_auto_update_clean_relaunch(pane, old_version, new_version, config).await;
-        return;
+        return true;
     }
 
     // Step 1c: Cancel the 2.1.283+ "Rewind" picker that Step 1's OWN interrupt
@@ -6534,7 +6621,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
             "auto_update_deferred",
             serde_json::json!({"reason": "not_idle"}),
         );
-        return;
+        return false;
     }
     const EXIT_INJECT_ATTEMPTS: u32 = 2;
     for attempt in 1..=EXIT_INJECT_ATTEMPTS {
@@ -6617,7 +6704,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
             message: "claude-watch: auto-update FAILED — Claude Code did not exit",
         })
         .await;
-        return;
+        return true;
     }
     info!("auto-update: Claude Code exited");
 
@@ -6678,7 +6765,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     );
     if let Err(e) = std::fs::write(&config.claude.relaunch_script, &script_content) {
         tracing::error!(error = %e, "auto-update: failed to write relaunch script");
-        return;
+        return true;
     }
     #[cfg(unix)]
     {
@@ -6698,7 +6785,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
             path = %config.claude.relaunch_script,
             "auto-update: relaunch script missing immediately after write -- aborting inject"
         );
-        return;
+        return true;
     }
 
     // Step 6: Inject the self-healing guarded relaunch one-liner. If the
@@ -6802,7 +6889,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
                 message: "claude-watch: auto-update FAILED -- Claude did not restart even after a clean-restart fallback; resume prompt NOT injected (would have hit a raw shell). Operator must relaunch manually.",
             })
             .await;
-            return;
+            return true;
         }
         info!("auto-update: clean-restart fallback brought Claude back up");
     }
@@ -6823,7 +6910,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
             "auto_update_failed",
             serde_json::json!({"reason": "bypass_dialog_stuck_after_relaunch"}),
         );
-        return;
+        return true;
     }
 
     // Step 8: Wait for the idle prompt (Claude Code is ready for input).
@@ -6871,6 +6958,7 @@ async fn run_auto_update(pane: &str, old_version: &str, new_version: &str, confi
     })
     .await;
     info!("auto-update: complete ({} → {})", old_version, new_version);
+    true
 }
 
 /// Pure function: decide whether a self-heal retry should reset the dead-check
@@ -9390,7 +9478,12 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
                         ),
                     );
 
-                    tmux::interrupt_and_wait(&effective_pane, 5).await;
+                    tmux::interrupt_and_wait_with_reason(
+                        &effective_pane,
+                        5,
+                        "malformed tool-call corrective directive",
+                    )
+                    .await;
                     inject_dispatch::inject_to_agent(&effective_pane, text).await;
 
                     // Record the offending block we just injected on so the
@@ -10468,6 +10561,40 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_update_pre_interrupt_gate_defers_when_not_idle() {
+        // Not idle -> may NOT interrupt (run_auto_update returns before any key).
+        assert!(!auto_update_may_interrupt(&tmux::ClaudeActivity::Thinking));
+        assert!(!auto_update_may_interrupt(
+            &tmux::ClaudeActivity::ToolRunning
+        ));
+        // Idle -> proceeds.
+        assert!(auto_update_may_interrupt(&tmux::ClaudeActivity::Idle));
+    }
+
+    #[test]
+    fn auto_update_outcome_stamps_and_clears_deferral() {
+        let mut st = crate::state::State::default();
+        apply_auto_update_outcome(&mut st, false);
+        assert!(st.last_update_deferred.is_some());
+        apply_auto_update_outcome(&mut st, true);
+        assert!(st.last_update_deferred.is_none());
+    }
+
+    #[test]
+    fn auto_update_deferral_backoff_window() {
+        assert!(!auto_update_deferral_backing_off(None));
+        assert!(!auto_update_deferral_retry_due(None));
+        assert!(auto_update_deferral_backing_off(Some(10.0)));
+        assert!(!auto_update_deferral_retry_due(Some(10.0)));
+        assert!(!auto_update_deferral_backing_off(Some(
+            AUTO_UPDATE_DEFER_BACKOFF_SECS
+        )));
+        assert!(auto_update_deferral_retry_due(Some(
+            AUTO_UPDATE_DEFER_BACKOFF_SECS
+        )));
+    }
+
     #[test]
     fn exit_inject_only_when_idle() {
         assert!(exit_inject_allowed(&tmux::ClaudeActivity::Idle));

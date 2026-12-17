@@ -325,6 +325,10 @@ pub struct State {
     pub last_update_attempt: Option<String>,
     #[serde(default)]
     pub update_in_progress: bool,
+    /// RFC3339 time of the last auto-update deferral because the main loop was
+    /// mid-turn (no keys sent). Drives the retry backoff; cleared on a real run.
+    #[serde(default)]
+    pub last_update_deferred: Option<String>,
     // Reauth detection
     #[serde(default)]
     pub reauth_detected: bool,

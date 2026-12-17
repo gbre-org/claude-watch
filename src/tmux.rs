@@ -1762,6 +1762,12 @@ pub(crate) fn self_clear_handoff_grace_secs_env() -> u64 {
         .unwrap_or(120)
 }
 
+/// Pure: should an automated interrupt announce itself? Only when the pane was
+/// actually mid-turn (not idle) — interrupting an idle pane cancels nothing.
+pub(crate) fn automated_interrupt_needs_alert(activity: &ClaudeActivity) -> bool {
+    !matches!(activity, ClaudeActivity::Idle)
+}
+
 /// Actively interrupt Claude Code: rapid-fire Escape, periodically Ctrl-B x2.
 /// Returns true if idle state confirmed within `timeout_secs`. Returns false
 /// at the deadline; callers should still proceed with their inject (the
@@ -1787,7 +1793,12 @@ pub(crate) fn self_clear_handoff_grace_secs_env() -> u64 {
 ///      in-pane FleetView selection to `main` (the same mechanism the inject
 ///      path already uses). No-op when `[tmux].focus_main_keys` is empty
 ///      (the default), so zero regression risk for setups not using it.
-pub async fn interrupt_and_wait(pane: &str, timeout_secs: u64) -> bool {
+/// Reason-labelled `interrupt_and_wait`. Identical behaviour, but when the pane
+/// was NOT idle at the start (so a live turn is about to be cancelled) it emits
+/// an `automated-interrupt` claude-event carrying `reason`. Claude Code renders
+/// the cancellation as "[Request interrupted by user]", so without this the
+/// operator is blamed for an interrupt that automation caused.
+pub async fn interrupt_and_wait_with_reason(pane: &str, timeout_secs: u64, reason: &str) -> bool {
     // Coordinate with an in-flight `self-clear`: if the self-clear tool is
     // mid-handoff (holding its lockfile), DEFER -- an Escape blast here would
     // clobber the `/clear`->resume-prompt sequence it drives into this same pane
@@ -1803,6 +1814,21 @@ pub async fn interrupt_and_wait(pane: &str, timeout_secs: u64) -> bool {
     // Reselect the main-loop tmux pane (if some other pane is active) and
     // return Claude Code's in-pane FleetView selection to main BEFORE the
     // Escape blast, so the interrupt can never cancel a subagent's turn.
+    let initial_activity = get_activity(pane).await;
+    if automated_interrupt_needs_alert(&initial_activity) {
+        let msg = format!(
+            "claude-watch interrupted the main loop (automated, reason: {reason}; pane was {initial_activity:?})"
+        );
+        info!(pane = %pane, reason, ?initial_activity, "automated interrupt of a non-idle pane");
+        crate::event_bus::emit(&crate::event_bus::ClaudeWatchAlert {
+            alert_type: "automated-interrupt",
+            stuck_reason: reason,
+            stale_minutes: None,
+            affected_watchers: vec![],
+            severity: crate::event_bus::Severity::Low,
+            message: &msg,
+        });
+    }
     reselect_main_loop_pane(pane).await;
     send_focus_main_keys(pane).await;
 
@@ -4723,6 +4749,15 @@ pub async fn healthcheck_brief(config: &crate::config::TmuxConfig) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automated_interrupt_alert_only_when_pane_not_idle() {
+        assert!(!automated_interrupt_needs_alert(&ClaudeActivity::Idle));
+        assert!(automated_interrupt_needs_alert(&ClaudeActivity::Thinking));
+        assert!(automated_interrupt_needs_alert(
+            &ClaudeActivity::ToolRunning
+        ));
+    }
+
     use super::*;
 
     // ---- Proactive login-expiry warning ----
