@@ -919,6 +919,19 @@ def main(argv: list[str]) -> int:
         rewritten = dict(rewritten)
         rewritten["enableAllProjectMcpServers"] = True
 
+    # Console questions are banned: the interactive AskUserQuestion dialog
+    # blocks the loop with nobody at the console. Emit a deny rule so the tool
+    # is removed from the model's tool list (verified to hold under
+    # --dangerously-skip-permissions). Merged with any existing deny list.
+    rewritten = dict(rewritten)
+    perms = dict(rewritten.get("permissions") or {})
+    deny = list(perms.get("deny") or [])
+    for tool in ("AskUserQuestion",):
+        if tool not in deny:
+            deny.append(tool)
+    perms["deny"] = deny
+    rewritten["permissions"] = perms
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # Write to a temp file then atomic-rename so a concurrent claude
     # launch never sees a half-written file.

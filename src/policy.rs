@@ -5560,6 +5560,32 @@ pub async fn check_update_trigger(config: &Config, state: &mut State, pane: &str
     });
 }
 
+/// Maximum age of an `update_in_progress` flag before it is considered stuck.
+const UPDATE_IN_PROGRESS_STALE_SECS: f64 = 3600.0;
+
+/// Clear an `update_in_progress` flag that has outlived any real update
+/// (older than an hour, no recorded attempt, or an unparseable timestamp).
+/// Returns true when the flag was cleared.
+///
+/// `check_auto_update` only runs on the alive path, so a session that stays on
+/// the dead-process branch (status line hidden, tokens=0) after a relaunch
+/// never reached its staleness clear and the flag stayed set for hours. The
+/// dead branch calls this too.
+pub(crate) fn clear_stale_update_in_progress(state: &mut State) -> bool {
+    if !state.update_in_progress {
+        return false;
+    }
+    let stale = match state.last_update_attempt.as_deref().and_then(elapsed_since) {
+        Some(elapsed) => elapsed > UPDATE_IN_PROGRESS_STALE_SECS,
+        None => true,
+    };
+    if stale {
+        warn!("update_in_progress is stale (>1h, missing or unparseable attempt time), clearing");
+        state.update_in_progress = false;
+    }
+    stale
+}
+
 pub async fn check_auto_update(config: &Config, state: &mut State, pane: &str) {
     if !config.auto_update.enabled {
         // Observability + latent-state hygiene for the config-disabled path.
@@ -7545,93 +7571,164 @@ async fn check_permission_prompt(
     true
 }
 
-/// AskUserQuestion stale monitor (Phase 1: detect + alarm ONLY).
+/// The ONLY keys the ask-question monitor ever sends to dismiss a stuck
+/// dialog. Never a digit and never `Enter`: either would SELECT an option
+/// (for example "1. Yes, restart now") instead of cancelling the dialog.
+pub(crate) const ASK_QUESTION_DISMISS_KEYS: [&str; 1] = ["Escape"];
+
+/// What the ask-question monitor decided this cycle (pure; no I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AskQuestionOutcome {
+    /// No blocking dialog (or monitor disabled / another monitor owns it).
+    Idle,
+    /// Dialog pending, threshold not yet reached (or already handled).
+    Pending,
+    /// Threshold reached and `reject_enabled` is false: alarm only.
+    Alarm { stale_minutes: u64 },
+    /// Threshold reached and `reject_enabled` is true: send Escape + inject.
+    Dismiss { stale_minutes: u64 },
+}
+
+/// Pure decision for one cycle of the AskUserQuestion monitor, given the
+/// captured pane text. Uses the NARROW blocking-question detector, NOT the
+/// broad `is_interactive_prompt` (which matches passive FleetView /
+/// Background-tasks overlays and caused a spurious alarm on 2026-07-13).
+pub(crate) fn ask_question_step(
+    config: &Config,
+    state: &mut State,
+    pane_text: &str,
+    now: &str,
+    permission_prompt_active: bool,
+) -> AskQuestionOutcome {
+    let cfg = &config.ask_question_monitor;
+    if !cfg.enabled || pane_text.is_empty() || permission_prompt_active {
+        // Still run the timer step so a disabled monitor clears any stale
+        // timer state (idempotent reset).
+        ask_question_timer_step(state, cfg.enabled, cfg.stale_seconds, false, now);
+        return AskQuestionOutcome::Idle;
+    }
+    let interactive = tmux::blocking_question_visible(pane_text);
+    match ask_question_timer_step(state, cfg.enabled, cfg.stale_seconds, interactive, now) {
+        AskQuestionTimerDecision::Clear => AskQuestionOutcome::Idle,
+        AskQuestionTimerDecision::Pending => AskQuestionOutcome::Pending,
+        AskQuestionTimerDecision::Fire { stale_minutes } if cfg.reject_enabled => {
+            AskQuestionOutcome::Dismiss { stale_minutes }
+        }
+        AskQuestionTimerDecision::Fire { stale_minutes } => {
+            AskQuestionOutcome::Alarm { stale_minutes }
+        }
+    }
+}
+
+/// AskUserQuestion stale monitor.
 ///
 /// Detects when an interactive `AskUserQuestion` / tool-permission /
 /// selection prompt has blocked the main loop (which reads as
-/// `ClaudeActivity::Idle` while the prompt is up — the menu still renders a
-/// `\u{276f}` cursor, so the prolonged-thinking detector never engages) for
-/// longer than `[ask_question_monitor].stale_seconds`, and emits a
-/// `ask-question-stale` claude-event + pingme exactly once per pending
-/// question. Resets when the prompt clears.
+/// `ClaudeActivity::Idle` while the prompt is up, so the prolonged-thinking
+/// detector never engages) for longer than `[ask_question_monitor].stale_seconds`.
 ///
-/// Phase 1 does NOT Escape / auto-reject / inject. The reject path (Phase 2
-/// Escape, Phase 3 inject of `explanation`) hooks in at the marked TODO
-/// below, gated on `config.ask_question_monitor.reject_enabled`.
+/// * `reject_enabled = false`: emit one `ask-question-stale` alarm + pingme.
+/// * `reject_enabled = true`: DISMISS the dialog with Escape ONLY (never a
+///   digit or Enter), reset the pending timer, emit a high-severity
+///   `ask-question-dismissed` event, then inject `explanation` so the loop
+///   proceeds without asking again.
+///
+/// Called from BOTH the alive path and the dead-process branch: an open
+/// dialog hides the status line (tokens=0/bashes=0), so a blocked session
+/// returns from the dead branch before the alive path is ever reached.
+///
+/// Returns true when a dialog was dismissed this cycle.
 ///
 /// `permission_prompt_active` is the permission-prompt monitor's claim on the
-/// dialog currently on screen. That monitor is the narrower, better-informed
-/// one — it knows the dialog is a tool-permission prompt, carries its text,
-/// and can act on it — so when it is handling the dialog this alarm stands
-/// down rather than paging a second time about a single block.
+/// dialog currently on screen; that narrower monitor handles it, so this one
+/// stands down rather than acting twice on a single block.
 async fn check_ask_question_stale(
     config: &Config,
     state: &mut State,
     pane: &str,
     now: &str,
     permission_prompt_active: bool,
-) {
+) -> bool {
     let cfg = &config.ask_question_monitor;
-    if !cfg.enabled || pane.is_empty() || permission_prompt_active {
-        // Still run the timer step so a disabled monitor clears any stale
-        // timer state (idempotent reset).
-        ask_question_timer_step(state, cfg.enabled, cfg.stale_seconds, false, now);
-        return;
-    }
-
-    // Use the NARROW blocking-question detector, NOT the broad
-    // `is_interactive_prompt` (which is biased toward true and matches passive
-    // FleetView / Background-tasks viewer overlays). A false positive here
-    // fires a spurious `ask-question-stale` alarm with no real block behind it
-    // (operator-reported false alarm, 2026-07-13). See
-    // `tmux::blocking_question_visible`.
-    let interactive = tmux::is_blocking_question(pane).await;
-    let decision = ask_question_timer_step(state, cfg.enabled, cfg.stale_seconds, interactive, now);
-
-    if let AskQuestionTimerDecision::Fire { stale_minutes } = decision {
-        let msg = format!(
-            "claude-watch: an interactive AskUserQuestion prompt has blocked \
-             the main loop for ~{}min (>{}s threshold). The operator may be \
-             away — the loop reads as Idle, so the prolonged-thinking \
-             detector never fired. Answer it or let it auto-resolve.",
-            stale_minutes, cfg.stale_seconds
-        );
-        warn!(
-            stale_minutes,
-            threshold_secs = cfg.stale_seconds,
-            "AskUserQuestion prompt stale — emitting alarm (Phase 1: alarm only)"
-        );
-        write_jsonl_log(
-            &config.general.log_file,
-            "ask_question_stale",
-            serde_json::json!({
-                "stale_minutes": stale_minutes,
-                "threshold_secs": cfg.stale_seconds,
-                "reject_enabled": cfg.reject_enabled,
-            }),
-        );
-        // Sink 1: structured claude-event (forces the loop to see the
-        // parseable stale_minutes field). Sink 2: pingme push.
-        alert::emit_event(crate::event_bus::ClaudeWatchAlert {
-            alert_type: "ask-question-stale",
-            stuck_reason: "AskUserQuestion prompt pending past stale threshold",
-            stale_minutes: Some(stale_minutes),
-            affected_watchers: vec![],
-            severity: crate::event_bus::Severity::Medium,
-            message: &msg,
-        });
-        alert::send_pingme(&msg).await;
-
-        // TODO(Phase 2/3): gate an auto-reject on `cfg.reject_enabled`.
-        //   Phase 2: when `cfg.reject_enabled`, send Escape to the pane
-        //     (tmux::interrupt_and_wait / a dedicated reject keystroke) to
-        //     cancel the AskUserQuestion menu safely.
-        //   Phase 3: after the reject lands, inject `cfg.explanation`
-        //     ("use your judgement") via inject_dispatch so the loop
-        //     proceeds autonomously. Both paths should claim the global
-        //     interrupt cooldown via try_claim_global_interrupt and apply
-        //     a per-fire backoff, mirroring the prolonged-thinking path.
-        // Phase 1 intentionally stops here: ALARM ONLY, no keystrokes.
+    let text = if cfg.enabled && !permission_prompt_active {
+        tmux::capture_pane(pane).await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    match ask_question_step(config, state, &text, now, permission_prompt_active) {
+        AskQuestionOutcome::Idle | AskQuestionOutcome::Pending => false,
+        AskQuestionOutcome::Alarm { stale_minutes } => {
+            let msg = format!(
+                "claude-watch: an interactive AskUserQuestion prompt has blocked \
+                 the main loop for ~{}min (>{}s threshold). The operator may be \
+                 away; the loop reads as Idle, so the prolonged-thinking \
+                 detector never fired. Answer it or let it auto-resolve.",
+                stale_minutes, cfg.stale_seconds
+            );
+            warn!(
+                stale_minutes,
+                threshold_secs = cfg.stale_seconds,
+                "AskUserQuestion prompt stale, emitting alarm"
+            );
+            write_jsonl_log(
+                &config.general.log_file,
+                "ask_question_stale",
+                serde_json::json!({
+                    "stale_minutes": stale_minutes,
+                    "threshold_secs": cfg.stale_seconds,
+                    "reject_enabled": cfg.reject_enabled,
+                }),
+            );
+            alert::emit_event(crate::event_bus::ClaudeWatchAlert {
+                alert_type: "ask-question-stale",
+                stuck_reason: "AskUserQuestion prompt pending past stale threshold",
+                stale_minutes: Some(stale_minutes),
+                affected_watchers: vec![],
+                severity: crate::event_bus::Severity::Medium,
+                message: &msg,
+            });
+            alert::send_pingme(&msg).await;
+            false
+        }
+        AskQuestionOutcome::Dismiss { stale_minutes } => {
+            warn!(
+                stale_minutes,
+                threshold_secs = cfg.stale_seconds,
+                pane = %pane,
+                "AskUserQuestion prompt stale, dismissing with Escape"
+            );
+            tmux::send_keys(pane, &ASK_QUESTION_DISMISS_KEYS).await;
+            // Forget this dialog so a fresh one gets its own timer.
+            state.ask_question_pending_since = None;
+            state.ask_question_alerted = false;
+            write_jsonl_log(
+                &config.general.log_file,
+                "ask_question_dismissed",
+                serde_json::json!({
+                    "stale_minutes": stale_minutes,
+                    "threshold_secs": cfg.stale_seconds,
+                    "keys": ASK_QUESTION_DISMISS_KEYS,
+                }),
+            );
+            let msg = format!(
+                "claude-watch: a console question blocked the main loop for over {}s \
+                 and was dismissed with Escape. The explanation was injected into the \
+                 pane. Check that the loop resumed.",
+                cfg.stale_seconds
+            );
+            alert::emit_event(crate::event_bus::ClaudeWatchAlert {
+                alert_type: "ask-question-dismissed",
+                stuck_reason: "AskUserQuestion dialog dismissed after stale threshold",
+                stale_minutes: Some(stale_minutes),
+                affected_watchers: vec![],
+                severity: crate::event_bus::Severity::High,
+                message: &msg,
+            });
+            // Let the dialog close before typing the explanation.
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            inject_dispatch::inject_to_agent(pane, &cfg.explanation).await;
+            true
+        }
     }
 }
 
@@ -7979,6 +8076,23 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
         // tokens=0/bashes=0 and sends every cycle down this branch (which
         // returns early). Run auto-resolve here too or the dialog is never seen.
         run_autoresolve_step(config, &effective_pane).await;
+
+        // The same hidden-status-line reasoning applies to a stuck
+        // AskUserQuestion dialog: it never reaches the alive path below, so
+        // run the ask-question monitor here too (alarm, or Escape-dismiss
+        // when `reject_enabled`).
+        if check_ask_question_stale(config, state, &effective_pane, &now, false).await {
+            state.consecutive_dead_checks = 0;
+            state.last_check = Some(now);
+            crate::state::save_state(&config.general.state_file, state);
+            return;
+        }
+
+        // check_auto_update (which owns the staleness clear) only runs on the
+        // alive path, so clear a stuck update_in_progress here as well.
+        if clear_stale_update_in_progress(state) {
+            crate::state::save_state(&config.general.state_file, state);
+        }
 
         // A Rewind picker parked on the pane hides the status bar, so the pane
         // reads tokens=0/bashes=0 and lands HERE -- a branch that previously
@@ -8888,8 +9002,8 @@ pub async fn check_cycle(config: &Config, state: &mut State) {
     // A pending interactive question blocks the main loop but reads as
     // Idle, so the prolonged-thinking detector misses it. Fire a fast,
     // specific alarm when it sits pending past the configured threshold.
-    // ALARM ONLY in Phase 1 — no Escape / reject / inject.
-    check_ask_question_stale(
+    // With `reject_enabled` the dialog is dismissed with Escape.
+    let _ = check_ask_question_stale(
         config,
         state,
         &effective_pane,
@@ -16104,6 +16218,138 @@ pane_unchanged_secs = 600
         assert_eq!(d, AskQuestionTimerDecision::Clear);
         assert!(state.ask_question_pending_since.is_none());
         assert!(!state.ask_question_alerted);
+    }
+
+    // --- AskUserQuestion monitor: Escape-only dismissal, dead-branch wiring ---
+
+    const ASK_QUESTION_PANE: &str =
+        include_str!("../tests/fixtures/ask_question_dialog_gbzen_restart.txt");
+
+    fn ask_question_config(reject: bool) -> Config {
+        let mut config = config_for_reset_test();
+        config.ask_question_monitor.enabled = true;
+        config.ask_question_monitor.stale_seconds = 45;
+        config.ask_question_monitor.reject_enabled = reject;
+        config
+    }
+
+    #[test]
+    fn test_ask_question_fixture_is_a_blocking_question() {
+        assert!(tmux::blocking_question_visible(ASK_QUESTION_PANE));
+    }
+
+    #[test]
+    fn test_ask_question_dismisses_only_after_stale_seconds() {
+        let config = ask_question_config(true);
+        let mut state = State::default();
+        let now = Utc::now().to_rfc3339();
+        // First sighting starts the timer; nothing is dismissed yet.
+        assert_eq!(
+            ask_question_step(&config, &mut state, ASK_QUESTION_PANE, &now, false),
+            AskQuestionOutcome::Pending
+        );
+        assert!(state.ask_question_pending_since.is_some());
+        // 60s later (> 45s) the dialog is dismissed.
+        state.ask_question_pending_since = Some(ask_q_now_offset(60));
+        let now = Utc::now().to_rfc3339();
+        assert!(matches!(
+            ask_question_step(&config, &mut state, ASK_QUESTION_PANE, &now, false),
+            AskQuestionOutcome::Dismiss { .. }
+        ));
+    }
+
+    #[test]
+    fn test_ask_question_without_reject_only_alarms() {
+        let config = ask_question_config(false);
+        let mut state = State::default();
+        state.ask_question_pending_since = Some(ask_q_now_offset(60));
+        let now = Utc::now().to_rfc3339();
+        assert!(matches!(
+            ask_question_step(&config, &mut state, ASK_QUESTION_PANE, &now, false),
+            AskQuestionOutcome::Alarm { .. }
+        ));
+    }
+
+    #[test]
+    fn test_ask_question_yields_to_permission_monitor_and_plain_pane() {
+        let config = ask_question_config(true);
+        let mut state = State::default();
+        state.ask_question_pending_since = Some(ask_q_now_offset(600));
+        let now = Utc::now().to_rfc3339();
+        assert_eq!(
+            ask_question_step(&config, &mut state, ASK_QUESTION_PANE, &now, true),
+            AskQuestionOutcome::Idle
+        );
+        assert!(state.ask_question_pending_since.is_none());
+        assert_eq!(
+            ask_question_step(
+                &config,
+                &mut state,
+                "just a normal idle pane\n> \n",
+                &now,
+                false
+            ),
+            AskQuestionOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn test_ask_question_dismiss_keys_are_escape_only() {
+        // Never a digit (selects an option, e.g. "1. Yes, restart now") and
+        // never Enter (confirms the highlighted option).
+        assert_eq!(ASK_QUESTION_DISMISS_KEYS, ["Escape"]);
+        for k in ASK_QUESTION_DISMISS_KEYS {
+            assert!(!k.chars().all(|c| c.is_ascii_digit()));
+            assert!(!k.eq_ignore_ascii_case("enter") && !k.eq_ignore_ascii_case("return"));
+        }
+    }
+
+    #[test]
+    fn test_dead_process_branch_runs_ask_question_monitor_and_resets_dead_checks() {
+        // The dialog hides the status line, so the session reads
+        // tokens=0/bashes=0 and returns from the dead-process branch before
+        // the alive path. The monitor must run inside that branch, right
+        // after autoresolve, and a dismissal must reset consecutive_dead_checks.
+        let src = include_str!("policy.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("test module marker")];
+        let start = prod
+            .find("// --- Dead process detection ---")
+            .expect("dead branch");
+        let branch = &prod[start..];
+        let autoresolve = branch.find("run_autoresolve_step(").expect("autoresolve");
+        let monitor = branch
+            .find("check_ask_question_stale(config, state, &effective_pane")
+            .expect("dead branch must invoke the ask-question monitor");
+        let rewind = branch
+            .find("stray_rewind_picker_should_be_cancelled(")
+            .expect("rewind");
+        assert!(autoresolve < monitor && monitor < rewind);
+        let after = &branch[monitor..rewind];
+        assert!(after.contains("state.consecutive_dead_checks = 0;"));
+        assert!(after.contains("return;"));
+    }
+
+    #[test]
+    fn test_clear_stale_update_in_progress() {
+        let mut state = State::default();
+        // Not set: nothing to do.
+        assert!(!clear_stale_update_in_progress(&mut state));
+        // Fresh attempt: left alone.
+        state.update_in_progress = true;
+        state.last_update_attempt = Some(ask_q_now_offset(60));
+        assert!(!clear_stale_update_in_progress(&mut state));
+        assert!(state.update_in_progress);
+        // Older than an hour: cleared (the 21h-stuck case).
+        state.last_update_attempt = Some(ask_q_now_offset(21 * 3600));
+        assert!(clear_stale_update_in_progress(&mut state));
+        assert!(!state.update_in_progress);
+        // Missing or unparseable attempt time: cleared.
+        for bad in [None, Some("not-a-time".to_string())] {
+            state.update_in_progress = true;
+            state.last_update_attempt = bad;
+            assert!(clear_stale_update_in_progress(&mut state));
+            assert!(!state.update_in_progress);
+        }
     }
 
     // --- Tool-permission prompt monitor: alert -> auto-deny ladder ---

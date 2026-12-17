@@ -52,6 +52,9 @@ def run_cwsr(
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/tmp/fake-home",
+        # The AskUserQuestion ban is on by default; opt out so the existing
+        # exact-form cases keep pinning the other flags.
+        "CLAUDE_DISALLOW_ASK_USER_QUESTION": "0",
     }
     if env:
         base_env.update(env)
@@ -81,6 +84,16 @@ failures: list[str] = []
 def expect(cond: bool, msg: str) -> None:
     if not cond:
         failures.append(msg)
+
+
+def test_print_disallows_ask_user_question() -> None:
+    """Console questions are banned: respawn keeps --disallowedTools."""
+    lines, _, _, _ = run_cwsr(
+        ["--print"], env={"CLAUDE_DISALLOW_ASK_USER_QUESTION": "1"}
+    )
+    tmux = [ln for ln in lines if ln.startswith("TMUX:")]
+    expect(bool(tmux) and "--disallowedTools AskUserQuestion" in tmux[0],
+           f"respawn should carry the ban, got {tmux!r}")
 
 
 def test_print_default() -> None:
@@ -308,6 +321,7 @@ def test_version_missing_arg() -> None:
 
 
 TESTS = [
+    test_print_disallows_ask_user_question,
     test_print_default,
     test_print_version_pin,
     test_print_with_auto_continue,

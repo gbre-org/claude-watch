@@ -876,6 +876,10 @@ fi
 if [ "${CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS:-}" = "1" ]; then
     CLAUDE_CMD="$CLAUDE_CMD --dangerously-skip-permissions"
 fi
+if [ "${CLAUDE_DISALLOW_ASK_USER_QUESTION:-1}" != "0" ]; then
+    # Console questions are banned (belt and braces with the generated settings permissions.deny); decisions go via botchat.
+    CLAUDE_CMD="$CLAUDE_CMD --disallowedTools AskUserQuestion"
+fi
 if [ -n "${CLAUDE_AUTO_CONTINUE:-}" ]; then
     _auto_continue_val="${CLAUDE_AUTO_CONTINUE_PROMPT:-The claude-container process was just (re)created. Run your session-start checklist, start event watchers, then check session-task for pending work.}"
     _auto_continue_quoted="'${_auto_continue_val//\'/\'\\\'\'}'"

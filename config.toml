@@ -1042,39 +1042,23 @@ cooldown_secs = 1800
 #stale_minutes = 6
 
 [ask_question_monitor]
-# AFK auto-reject of a stale interactive AskUserQuestion prompt.
+# Dismiss a stuck interactive AskUserQuestion dialog.
 #
-# Motivating incident: an unanswered AskUserQuestion froze the main loop.
-# A pending interactive question reads as Idle (the menu still renders a
-# selection cursor, so the idle-prompt scan classifies it as idle, NOT
-# Thinking), so the prolonged-thinking detector never fired and the loop
-# sat blocked until the heartbeat-stale alarm finally tripped at 389
-# minutes. This monitor gives a FAST, specific
-# "AskUserQuestion pending > N min" alarm.
+# Console questions are banned (the tool is removed by permission deny rules
+# and a baked obligation). This monitor is the backstop for a dialog that
+# still appears: a pending question reads as Idle, so the prolonged-thinking
+# detector never fires and the loop sits blocked.
 #
-# PHASE 1 (current): detect + alarm ONLY. claude-watch emits a
-# `ask-question-stale` claude-event + pingme exactly once per pending
-# question; it sends NO Escape and injects NOTHING (reject_enabled = false).
-# Phase 2 will gate an Escape-based auto-reject on reject_enabled; Phase 3
-# will then inject `explanation`. This composes with the already-live
-# presence-gate (blocks the question outright when the operator is
-# known-away) and heartbeat-stale (eventual last-resort backstop).
-#
-# Master switch for detection + alarm. Default true.
+# After `stale_seconds` with a blocking question on screen, and with
+# reject_enabled = true, claude-watch sends ONLY Escape (never a digit or
+# Enter), emits a high-severity `ask-question-dismissed` event, and injects
+# `explanation`. With reject_enabled = false it only raises the
+# `ask-question-stale` alarm. The dead-process branch runs the same check,
+# because an open dialog hides the status line.
 enabled = true
-# Seconds an interactive AskUserQuestion prompt may sit pending (main loop
-# blocked, reads as Idle) before the alarm fires. Default 240 (4 min) —
-# fast relative to the ~10-15 min heartbeat-stale window.
-stale_seconds = 240
-# PHASE 2/3 gate. When true, claude-watch will auto-REJECT the stale
-# question (Escape) and inject `explanation`. DEFAULT FALSE — Phase 1 ships
-# detect + alarm only; the reject path is not yet wired.
-reject_enabled = false
-# PHASE 3 payload (unused in Phase 1 — no inject happens). The
-# "use your judgement" text injected AFTER an auto-reject so the loop
-# proceeds autonomously and safely. Carried now so the schema is stable
-# across the phased rollout.
-explanation = "claude-watch auto-rejected this prompt because it blocked the main loop while the operator was away. Do NOT ask again — use your judgement and proceed autonomously with the safest reasonable default, noting the assumption you made."
+stale_seconds = 45
+reject_enabled = true
+explanation = "Console questions are banned and claude-watch dismissed this one with Escape because it blocked the main loop. Do NOT ask in the console again. Send the decision via botchat-send with --choice buttons (one decision per message, recommended option first labelled '(recommended)', context in a separate structured message sent first), execute your default, and continue."
 
 [permission_prompt_monitor]
 # Detection + auto-DENY of a stale TOOL-PERMISSION prompt — the

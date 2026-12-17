@@ -83,6 +83,9 @@ def run_block(block: str, env: dict) -> str:
     """Run the extracted bash block under bash -c with the given env,
     then echo $CLAUDE_CMD. Returns the printed value."""
     script = f"set -u\n{block}\nprintf '%s\\n' \"$CLAUDE_CMD\"\n"
+    # The AskUserQuestion ban is on by default; existing exact-form cases
+    # opt out so they keep pinning the other flags. The ban has its own tests.
+    env = {"CLAUDE_DISALLOW_ASK_USER_QUESTION": "0", **env}
     # The block reads CLAUDE_SHIM_SETTINGS_PATH; bash needs it set or
     # unset depending on the test case. We pass via env.
     result = subprocess.run(
@@ -125,6 +128,15 @@ def test_unset_shim_path_bare_claude() -> None:
     cmd = run_block(BLOCK, env)
     expect(cmd == "exec claude",
            f"unset shim path: expected bare 'exec claude', got {cmd!r}")
+
+
+def test_ask_user_question_disallowed_by_default() -> None:
+    """Console questions are banned: --disallowedTools AskUserQuestion by default."""
+    cmd = run_block(BLOCK, {"PATH": "/usr/bin:/bin", "CLAUDE_DISALLOW_ASK_USER_QUESTION": "1"})
+    expect(cmd.endswith("--disallowedTools AskUserQuestion"),
+           f"ask-question ban: got {cmd!r}")
+    expect("AskUserQuestion" not in run_block(BLOCK, {"PATH": "/usr/bin:/bin"}),
+           "opt-out env =0 should drop the flag")
 
 
 def test_empty_shim_path_bare_claude() -> None:
@@ -466,6 +478,7 @@ def test_user_tier_not_in_source_list() -> None:
 # ---------------------------------------------------------------------------
 
 TESTS = [
+    test_ask_user_question_disallowed_by_default,
     test_unset_shim_path_bare_claude,
     test_empty_shim_path_bare_claude,
     test_set_shim_path_includes_setting_sources,

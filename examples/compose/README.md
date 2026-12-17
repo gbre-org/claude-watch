@@ -112,7 +112,10 @@ carrier file is fresh) should NOT be baked into the public image and should NOT
 rely on an imperative `register-*.sh` you re-run each session (session-scoped
 obligation state is WIPED on every container recreate, and nothing re-arms it
 automatically — the exact gap this mechanism closes). Instead, declare them as
-**bind-mounted manifests**:
+**bind-mounted manifests**. (The `AskUserQuestion` presence-gate used as the
+example below is superseded: the image now bakes an unconditional
+`no-console-questions` deny, so an operator presence-gate row on that tool is
+redundant and should be retired.)
 
 1. Create a host dir, e.g. `~/.config/claude-container/obligations/`.
 2. Drop one JSON file per obligation row. The schema mirrors the

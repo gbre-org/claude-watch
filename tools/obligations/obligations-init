@@ -129,6 +129,7 @@ SUBAGENT_QUEUE_MUTATING_BANNED_TAG = "[default-seed] subagent_queue_mutating_ban
 SHELL_SUBST_FREE_TEXT_TAG = "[default-seed] shell_substitution_in_free_text"
 NO_BG_HOSTBASH_RUN_COMMAND_TAG = "[default-seed] no_bg_hostbash:run_command"
 NO_BG_HOSTBASH_RUN_SCRIPT_TAG = "[default-seed] no_bg_hostbash:run_script"
+NO_CONSOLE_QUESTIONS_TAG = "[default-seed] no-console-questions"
 
 # Default in-container path where the operator's bind-mounted, USER-MANAGED
 # obligation manifest dir lands (the entrypoint mounts
@@ -284,6 +285,35 @@ def _row_already_present(cli: str, tag: str) -> bool:
         if ob.get("deny_message") == tag:
             return True
     return False
+
+
+NO_CONSOLE_QUESTIONS_NEVER_PATH = "/nonexistent/no-console-questions"
+NO_CONSOLE_QUESTIONS_MSG = (
+    "Console questions are banned. Send the decision via botchat-send with "
+    "--choice buttons (one decision per message, recommended option first "
+    "labelled '(recommended)', context in a separate structured message sent "
+    "first; see the botchat style guide), execute the default, and continue."
+)
+
+
+def _row_with_prefix_present(cli: str, tag: str) -> bool:
+    """True iff an active obligation whose deny message STARTS with ``tag``
+    exists (for seeds that append human-readable text after the tag)."""
+    try:
+        proc = subprocess.run(
+            [cli, "list", "--json"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        data = json.loads(proc.stdout) if proc.returncode == 0 else {}
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError,
+            json.JSONDecodeError, ValueError):
+        return False
+    obs = data.get("obligations", []) if isinstance(data, dict) else []
+    return any(
+        isinstance(ob, dict)
+        and str(ob.get("deny_message", "")).startswith(tag)
+        for ob in obs
+    )
 
 
 def _main_loop_only_evaluator_params(eval_cmd: str) -> dict:
@@ -986,6 +1016,56 @@ def seed_no_bg_hostbash(cli: str, *, dry_run: bool = False,
     return rc_all
 
 
+def seed_no_console_questions(cli: str, *, dry_run: bool = False,
+                              force: bool = False,
+                              verbose: bool = False) -> int:
+    """Add the ``no-console-questions`` row: an UNCONDITIONAL deny of the
+    interactive ``AskUserQuestion`` tool. No presence file, no operator-present
+    exemption, no main-loop scoping: decisions go through botchat instead.
+
+    Implemented with ``file_exists`` on a path that never exists (satisfied
+    only when present, so it is never satisfied). Defense in depth: the tool is
+    also removed by ``permissions.deny`` + ``--disallowedTools`` at launch.
+    Any operator presence-gate row on the same tool is redundant (a deny from
+    this row wins) and should be retired.
+    """
+    if not force and _row_with_prefix_present(cli, NO_CONSOLE_QUESTIONS_TAG):
+        if verbose:
+            print("no-console-questions: already seeded -- skipping",
+                  file=sys.stderr)
+        return 0
+    cmd = [
+        cli, "add",
+        "--tool-pattern", "AskUserQuestion",
+        "--predicate", "file_exists",
+        "--params", json.dumps({"path": NO_CONSOLE_QUESTIONS_NEVER_PATH}),
+        "--ttl", "0",
+        "--enforcement", "gate",
+        "--deny-msg", NO_CONSOLE_QUESTIONS_TAG + " " + NO_CONSOLE_QUESTIONS_MSG,
+        "--created-by", "obligations-init",
+        "--json",
+    ]
+    if dry_run:
+        print("DRY-RUN: " + " ".join(cmd))
+        return 0
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        print(f"obligations-init: subprocess failed: {e}", file=sys.stderr)
+        return 1
+    if proc.returncode != 0:
+        print("obligations-init: obligations add failed "
+              f"rc={proc.returncode}", file=sys.stderr)
+        if proc.stderr:
+            print(proc.stderr, file=sys.stderr)
+        return 1
+    if verbose:
+        print("no-console-questions: seeded", file=sys.stderr)
+    return 0
+
+
 def seed_subagent_queue_mutating_banned(cli: str, *, dry_run: bool = False,
                                           force: bool = False,
                                           verbose: bool = False) -> int:
@@ -1510,6 +1590,7 @@ SEEDERS = {
     "subagent_queue_mutating_banned": seed_subagent_queue_mutating_banned,
     "shell_substitution_in_free_text": seed_shell_substitution_in_free_text,
     "no_bg_hostbash": seed_no_bg_hostbash,
+    "no_console_questions": seed_no_console_questions,
 }
 
 
@@ -1618,6 +1699,10 @@ def main() -> int:
         cli, dry_run=args.dry_run, force=args.force, verbose=args.verbose,
     )
 
+    rc_ncq = seed_no_console_questions(
+        cli, dry_run=args.dry_run, force=args.force, verbose=args.verbose,
+    )
+
     # User-managed obligation manifests from the bind-mounted, operator-owned
     # config dir. Applied AFTER all baked default-seed rows so an operator
     # manifest can layer on top of (never displace) the container-policy
@@ -1633,7 +1718,7 @@ def main() -> int:
     )
 
     # Return first non-zero exit code (if any)
-    return rc or rc2 or rc3 or rc4 or rc5 or rc_orphan or rc_unacked or rc6 or rc7 or rc_fts or rc_bg or rc8
+    return rc or rc2 or rc3 or rc4 or rc5 or rc_orphan or rc_unacked or rc6 or rc7 or rc_fts or rc_bg or rc_ncq or rc8
 
 
 if __name__ == "__main__":
