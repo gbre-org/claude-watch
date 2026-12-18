@@ -2205,30 +2205,23 @@ fn default_memory_reminder_idle_interval_secs() -> u64 {
 /// outright when the operator is known-away) and the heartbeat-stale alarm
 /// (the eventual last-resort backstop).
 #[derive(Debug, Deserialize, Clone)]
-// `explanation` is unused until Phase 3 (it carries the post-reject inject
-// text); `reject_enabled` is consumed only in a log field in Phase 1. Allow
-// dead_code so the warning-free release build (RUSTFLAGS=-D warnings) passes
-// while the action paths are still gated off. Remove when Phase 2/3 lands.
-#[allow(dead_code)]
 pub struct AskQuestionMonitorConfig {
     /// Master switch. Default: true — detection + alarm are on by default;
     /// the *action* (reject) stays gated behind `reject_enabled`.
     #[serde(default = "default_ask_question_enabled")]
     pub enabled: bool,
     /// Seconds an interactive `AskUserQuestion` prompt may sit pending
-    /// (main loop blocked, reads as Idle) before the alarm fires. Default
-    /// 240 (4 min) — fast relative to the ~15-min heartbeat-stale window.
+    /// (main loop blocked, reads as Idle) before the alarm fires or, with
+    /// `reject_enabled`, the dialog is dismissed. Default 45.
     #[serde(default = "default_ask_question_stale_seconds")]
     pub stale_seconds: u64,
-    /// Phase 2/3 gate: when true, claude-watch will auto-REJECT the stale
-    /// question (Escape) and inject `explanation`. **Default FALSE** —
-    /// Phase 1 ships detect+alarm only; the reject path is not yet wired.
+    /// When true (default), claude-watch dismisses the stale question with
+    /// Escape ONLY (never a digit or Enter) and injects `explanation`. When
+    /// false it only raises the `ask-question-stale` alarm.
     #[serde(default = "default_ask_question_reject_enabled")]
     pub reject_enabled: bool,
-    /// Phase 3 payload: the "use your judgement" text injected AFTER an
-    /// auto-reject so the loop proceeds autonomously and safely. Unused in
-    /// Phase 1 (no inject happens) — carried now so the config schema is
-    /// stable across the phased rollout.
+    /// Text injected AFTER the dismissal so the loop proceeds without
+    /// asking again (decisions go through botchat).
     #[serde(default = "default_ask_question_explanation")]
     pub explanation: String,
 }
@@ -2249,17 +2242,16 @@ fn default_ask_question_enabled() -> bool {
 }
 
 fn default_ask_question_stale_seconds() -> u64 {
-    240
+    45
 }
 
 fn default_ask_question_reject_enabled() -> bool {
-    // Phase 1: detect + alarm only. The auto-reject action stays OFF until
-    // Phase 2 wires the Escape path and it is explicitly opted into.
-    false
+    // Console questions are banned: dismiss a stuck dialog by default.
+    true
 }
 
 fn default_ask_question_explanation() -> String {
-    "claude-watch auto-rejected this prompt because it blocked the main      loop while the operator was away. Do NOT ask again — use your      judgement and proceed autonomously with the safest reasonable      default, noting the assumption you made."
+    "Console questions are banned and claude-watch dismissed this one with Escape because it blocked the main loop. Do NOT ask in the console again. Send the decision via botchat-send with --choice buttons (one decision per message, recommended option first labelled '(recommended)', context in a separate structured message sent first), execute your default, and continue."
         .to_string()
 }
 
@@ -3245,9 +3237,9 @@ cooldown = 300
         // No [ask_question_monitor] in SAMPLE_CONFIG -> Phase-1 defaults.
         let config = parse_config(SAMPLE_CONFIG).unwrap();
         assert!(config.ask_question_monitor.enabled);
-        assert_eq!(config.ask_question_monitor.stale_seconds, 240);
-        // Phase 1: the reject ACTION is OFF by default.
-        assert!(!config.ask_question_monitor.reject_enabled);
+        assert_eq!(config.ask_question_monitor.stale_seconds, 45);
+        // Dismiss-on-stale is ON by default (console questions are banned).
+        assert!(config.ask_question_monitor.reject_enabled);
         assert!(!config.ask_question_monitor.explanation.is_empty());
     }
 

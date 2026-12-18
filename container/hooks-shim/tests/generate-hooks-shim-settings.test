@@ -121,7 +121,8 @@ def test_no_hooks_key_passthrough() -> None:
         write_json(inp, {"someOtherKey": {"x": 1}, "permissions": {"deny": []}})
         run_helper(str(inp), str(out))
         result = load_output(out)
-        expect(result == {"someOtherKey": {"x": 1}, "permissions": {"deny": []}},
+        expect(result == {"someOtherKey": {"x": 1},
+                          "permissions": {"deny": ["AskUserQuestion"]}},
                f"no-hooks: expected passthrough, got {result}")
 
 
@@ -132,7 +133,8 @@ def test_empty_hooks_dict_passthrough() -> None:
         write_json(inp, {"hooks": {}})
         run_helper(str(inp), str(out))
         result = load_output(out)
-        expect(result == {"hooks": {}},
+        expect(result == {"hooks": {},
+                          "permissions": {"deny": ["AskUserQuestion"]}},
                f"empty-hooks: expected unchanged, got {result}")
 
 
@@ -236,7 +238,9 @@ def test_other_top_level_keys_preserved() -> None:
         })
         run_helper(str(inp), str(out))
         result = load_output(out)
-        expect(result["permissions"] == {"deny": ["Bash(rm -rf /)"]},
+        # AskUserQuestion is always appended to the deny list (console
+        # questions are banned); existing entries are preserved.
+        expect(result["permissions"] == {"deny": ["Bash(rm -rf /)", "AskUserQuestion"]},
                "other-keys: permissions should pass through")
         expect(result["env"] == {"FOO": "bar"},
                "other-keys: env should pass through")

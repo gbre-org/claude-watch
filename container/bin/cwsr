@@ -184,6 +184,10 @@ build_claude_cmd() {
     if [ "${CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS:-}" = "1" ]; then
         cmd="$cmd --dangerously-skip-permissions"
     fi
+    # Mirror entrypoint.sh: console questions are banned.
+    if [ "${CLAUDE_DISALLOW_ASK_USER_QUESTION:-1}" != "0" ]; then
+        cmd="$cmd --disallowedTools AskUserQuestion"
+    fi
     if [ -n "${CLAUDE_AUTO_CONTINUE:-}" ]; then
         local q="'${CLAUDE_AUTO_CONTINUE//\'/\'\\\'\'}'"
         cmd="$cmd --continue $q"

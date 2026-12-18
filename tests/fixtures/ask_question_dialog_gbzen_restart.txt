@@ -1,0 +1,16 @@
+● I need to confirm before touching the GBZen service.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · GBZen restart
+
+  Restart GBZen now to pick up the new config?
+
+  ❯ 1. Yes, restart now
+       Restart the service immediately.
+    2. Wait until idle
+       Restart once the queue is empty.
+    3. Skip
+       Leave the service running.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel
