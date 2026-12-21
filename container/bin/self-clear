@@ -1085,6 +1085,7 @@ def inject(pane, text, label="inject", slash_command=False, escape=False):
     else:
         log(f"  [{label}] WARNING: claude-watch inject failed (rc={rc}). "
             f"out={out!r} pane: {capture_pane_text(pane)}")
+    return rc
 
 
 def _stamp_handoff_marker():

@@ -72,7 +72,7 @@ The cursor starts on the first row, the detail screen is "Reconnect / Disable" f
 
 4. **Variant flags** (rarely needed):
    - `--menu-timeout N` — max seconds to wait for each `/mcp` screen to render (default 15).
-   - `--result-timeout N` — max seconds to wait for the `Reconnected`/`Failed` result line after confirming Reconnect (default 20).
+   - `--result-timeout N` — max seconds to wait for the `Reconnected`/`Failed` result line after confirming Reconnect (default: the MCP connect timeout, `$MCP_TIMEOUT` or 30s, at least 35s, plus 15s).
    - `--no-verify` — skip the secondary `claude mcp list` cross-check appended to the result.
    - `--log-file PATH` (env `$CLAUDE_SELF_MCP_RECONNECT_LOG`) / `--state-file PATH` (env `$CLAUDE_SELF_MCP_RECONNECT_STATE`) / `--lock-file PATH` (env `$CLAUDE_SELF_MCP_RECONNECT_LOCK`) — override the log / state / lockfile paths.
 
