@@ -37,6 +37,7 @@ mod inject_intent;
 mod inject_lock;
 mod inject_menu;
 mod inject_probe;
+mod inject_recover;
 mod logging;
 mod metrics;
 mod obligation_arm;
@@ -1669,6 +1670,8 @@ async fn run_daemon() {
         // turn (see `inject_intent`). No-op unless an unexpired intent file
         // exists.
         service_inject_intents(&current_config).await;
+        // Close an abandoned `/mcp` panel (see `inject_recover`).
+        service_stuck_menu(&current_config, &state.last_known_pane).await;
 
         // Full check cycle at general.check_interval
         if now.duration_since(last_full_check) >= general_interval {
@@ -2098,6 +2101,43 @@ async fn service_inject_intents(config: &config::Config) {
     }
 }
 
+/// A non-cancelling submit that recovers a blocked pane and retries ONCE.
+async fn inject_with_recovery(pane: &str, text: &str, slash_command: bool) -> tmux::InjectOutcome {
+    let state_file = config::try_load_config().ok().map(|c| c.general.state_file);
+    let dir = inject_recover::state_dir(state_file.as_deref());
+    inject_recover::record_payload(&dir, pane, text);
+
+    let mut retried = false;
+    // Never type into the panel: the payload's characters would press items.
+    if inject_recover::menu_blocks(pane).await {
+        if inject_recover::recover(pane, &dir).await != inject_recover::Recovery::Recovered {
+            return tmux::InjectOutcome::PromptDirty;
+        }
+        retried = true;
+    }
+    let outcome = tmux::inject_and_verify(pane, text, true, slash_command, false).await;
+    if retried
+        || outcome != tmux::InjectOutcome::PromptDirty
+        || inject_recover::recover(pane, &dir).await != inject_recover::Recovery::Recovered
+    {
+        return outcome;
+    }
+    tmux::inject_and_verify(pane, text, true, slash_command, false).await
+}
+
+/// Daemon-side recovery: close a `/mcp` panel that has sat unchanged past the
+/// idle threshold, even when nobody is trying to inject.
+async fn service_stuck_menu(config: &config::Config, pane: &str) {
+    if pane.is_empty() || !inject_recover::menu_blocks(pane).await {
+        return;
+    }
+    let Some(_guard) = inject_lock::InjectLock::try_acquire("daemon-recover") else {
+        return;
+    };
+    let dir = inject_recover::state_dir(Some(&config.general.state_file));
+    inject_recover::recover(pane, &dir).await;
+}
+
 /// Handler for `claude-watch inject`. Returns a process exit code:
 ///   0 = typed (no-submit) OR submission verified
 ///   3 = submit keystrokes sent but the payload was still on the prompt line
@@ -2168,7 +2208,14 @@ async fn run_inject(
         }
     }
 
-    let outcome = tmux::inject_and_verify(&pane, text, submit, slash_command, escape).await;
+    // The non-cancelling submit path can be wedged by a leftover `/mcp` panel
+    // or residue on the input line; recover (see `inject_recover`) and retry
+    // once rather than refusing forever. `--escape` wipes the line itself.
+    let outcome = if submit && !escape {
+        inject_with_recovery(&pane, text, slash_command).await
+    } else {
+        tmux::inject_and_verify(&pane, text, submit, slash_command, escape).await
+    };
 
     let (mut code, mut status) = match outcome {
         tmux::InjectOutcome::Typed => (0, "typed"),
@@ -2291,9 +2338,10 @@ async fn run_inject(
         }
     } else if code == 4 {
         eprintln!(
-            "[claude-watch inject] REFUSED on pane {}: after typing, the prompt line held more \
-             than our payload (residue from a half-typed line, or a peer injector). The payload \
-             was RETRACTED and NOTHING was submitted — retry once the line is clear.",
+            "[claude-watch inject] REFUSED on pane {}: the prompt line held more than our \
+             payload (residue from a half-typed line, or a peer injector), or a /mcp panel is \
+             open. NOTHING was submitted. Recovery runs once the panel or text has sat idle \
+             long enough; retry later.",
             pane
         );
     } else {

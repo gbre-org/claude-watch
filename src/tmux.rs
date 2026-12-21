@@ -2027,7 +2027,7 @@ pub(crate) fn insert_probe_allowed(capture: Option<&str>) -> bool {
 /// the guard and the keystroke. Skipping the probe costs nothing on a modal —
 /// there is no INSERT mode to reach — and the caller's payload is no worse off
 /// than it already was.
-async fn ensure_insert_mode(pane: &str) {
+pub(crate) async fn ensure_insert_mode(pane: &str) {
     // (0) A `/login` modal owns the pane: probing it deposits a literal `i`
     // that nothing downstream can take back. Send NOTHING.
     if login_dialog_on_pane(pane).await {

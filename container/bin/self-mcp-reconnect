@@ -210,6 +210,38 @@ def _default_server() -> str:
     return env or "mcp-adaptor"
 
 
+# Claude Code's own MCP connect timeout (`MCP_TIMEOUT`, milliseconds). A
+# Reconnect can run this long before the dialog shows its outcome, so the
+# result wait must exceed it: giving up earlier leaves an attempt running
+# that later redraws the failure dialog over a pane already declared clean.
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 30.0
+MIN_RESULT_TIMEOUT_SECONDS = 35.0
+RESULT_TIMEOUT_MARGIN_SECONDS = 15.0
+
+
+def connect_timeout_seconds() -> float:
+    """The session's MCP connect timeout: $MCP_TIMEOUT, else the `env` block
+    of Claude Code's settings.json, else 30s."""
+    raw = os.environ.get("MCP_TIMEOUT", "").strip()
+    if not raw:
+        cfg = os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or f"{_HOME}/.claude"
+        try:
+            data = json.loads((Path(cfg) / "settings.json").read_text())
+            raw = str(data.get("env", {}).get("MCP_TIMEOUT", "")).strip()
+        except Exception:
+            raw = ""
+    try:
+        ms = float(raw)
+    except ValueError:
+        return DEFAULT_CONNECT_TIMEOUT_SECONDS
+    return ms / 1000.0 if ms > 0 else DEFAULT_CONNECT_TIMEOUT_SECONDS
+
+
+def default_result_timeout() -> float:
+    return (max(MIN_RESULT_TIMEOUT_SECONDS, connect_timeout_seconds())
+            + RESULT_TIMEOUT_MARGIN_SECONDS)
+
+
 LOG_FILE = _default_log_file()
 STATE_FILE = _default_state_file()
 LOCKFILE = _default_lock_file()
@@ -658,6 +690,119 @@ def close_any_menu(pane: str, max_attempts: int = 8) -> bool:
     return not any_mcp_menu_visible(capture(pane))
 
 
+# ---------------------------------------------------------------------------
+# Proof that the pane is back at the bare prompt. "No menu in this one capture"
+# is not proof: the dialog can be redrawn seconds later, and a half-painted or
+# unrelated screen shows no menu either.
+# ---------------------------------------------------------------------------
+
+CLOSED_STABLE_LOOKS = 3
+CLOSED_MAX_LOOKS = 24
+CLOSED_MAX_ESCAPES = 8
+CLOSED_LOOK_INTERVAL = 0.7
+
+_SGR_RE = re.compile(r"\x1b\[([0-9;:]*)([@-~])")
+
+# Text this tool (or claude-watch) types. Only such residue is ever cleared
+# here; anything else on the input line may be a human's half-typed message.
+OWN_TEXT_PREFIXES = ("/mcp", "[self-mcp-reconnect", "[CLAUDE-WATCH]")
+
+
+def _strip_faint(line: str):
+    """(plain_text, all_visible_chars_are_faint) for one `capture-pane -e` row."""
+    faint, pos, out, non_faint, visible = False, 0, [], False, False
+    for m in list(_SGR_RE.finditer(line)) + [None]:
+        chunk = line[pos:m.start() if m else len(line)]
+        out.append(chunk)
+        if chunk.strip():
+            visible = True
+            non_faint = non_faint or not faint
+        if m is None:
+            break
+        pos = m.end()
+        if m.group(2) != "m":
+            continue
+        params = iter((m.group(1) or "0").split(";"))
+        for p in params:
+            if p in ("", "0", "22"):
+                faint = False
+            elif p == "2":
+                faint = True
+            elif p in ("38", "48", "58"):     # skip extended-colour arguments
+                for _ in range({"5": 1, "2": 3}.get(next(params, ""), 0)):
+                    next(params, None)
+    return "".join(out), visible and not non_faint
+
+
+def prompt_input_text(pane: str):
+    """Real (typed) text on the input line: "" when empty, ghost suggestion or
+    placeholder hint; None when no input line is on screen."""
+    out, rc = sc.run(["tmux", "capture-pane", "-t", pane, "-p", "-e"])
+    if rc != 0 or not out:
+        return None
+    for raw in reversed(out.splitlines()):
+        plain, _ = _strip_faint(raw)
+        if plain.startswith("\u276f"):        # column 0: menu rows are indented
+            after = raw[raw.index("\u276f") + 1:]
+            lead = raw[:raw.index("\u276f")]
+            carried = "".join(m.group(0) for m in _SGR_RE.finditer(lead))
+            text, faint = _strip_faint(carried + after)
+            text = text.strip()
+            return "" if faint or text.startswith('Try "') else text
+    return None
+
+
+def pane_prompt_state(pane: str) -> str:
+    """"menu", "bare" (empty input line), "dirty" or "unknown"."""
+    if any_mcp_menu_visible(capture(pane)):
+        return "menu"
+    text = prompt_input_text(pane)
+    if text is None:
+        return "unknown"
+    return "dirty" if text else "bare"
+
+
+def settle_at_prompt(pane: str) -> bool:
+    """Escape (bounded, only while a menu is on screen) until the main prompt
+    is seen `CLOSED_STABLE_LOOKS` times in a row; a late redraw restarts the
+    count. False if that could not be proven."""
+    stable = escapes = 0
+    for _ in range(CLOSED_MAX_LOOKS):
+        state = pane_prompt_state(pane)
+        if state in ("bare", "dirty"):
+            stable += 1
+            if stable >= CLOSED_STABLE_LOOKS:
+                return True
+        else:
+            stable = 0
+            if state == "menu":
+                if escapes >= CLOSED_MAX_ESCAPES:
+                    break
+                escapes += 1
+                _send_key(pane, "Escape", settle=0.4)
+                continue
+        time.sleep(CLOSED_LOOK_INTERVAL)
+    return False
+
+
+def clear_own_residue(pane: str) -> bool:
+    """Empty the input line if it holds text we typed. True when the line is
+    empty afterwards; foreign text is left alone."""
+    for _ in range(10):
+        text = prompt_input_text(pane)
+        if text is None:
+            return False
+        if not text:
+            return True
+        if not text.startswith(OWN_TEXT_PREFIXES):
+            log(f"  input line holds text this tool did not type; leaving it: {text!r}")
+            return False
+        log(f"  clearing our own residue from the input line: {text!r}")
+        _send_key(pane, "C-e", settle=0.1)
+        _send_key(pane, "C-u", settle=0.3)
+    return not prompt_input_text(pane)
+
+
 def emit_event(message: str, tag: str, priority: str = "high", data=None) -> None:
     """Emit a claude-event. Best effort (claude-event may be absent)."""
     if not shutil.which("claude-event"):
@@ -708,14 +853,17 @@ def do_reconnect(pane: str, server: str, menu_timeout: float, result_timeout: fl
 def _ensure_menu_closed(pane: str, server: str) -> bool:
     """Close the picker and verify; emit a loud event if it will not close."""
     try:
-        closed = close_any_menu(pane)
+        closed = settle_at_prompt(pane)
+        if closed:
+            clear_own_residue(pane)
     except Exception:
         log(f"  EXCEPTION while closing the /mcp menu: {traceback.format_exc()}")
         closed = False
     if closed:
-        log("  /mcp menu confirmed closed (or never open)")
+        log("  /mcp menu confirmed closed: main prompt verified on screen")
         return True
-    log("  FAIL: /mcp menu STILL OPEN after Escape retries; emitting event")
+    log("  FAIL: main prompt NOT verified after Escape retries (menu still open?); "
+        "emitting event")
     emit_event(
         f"self-mcp-reconnect could not close the /mcp panel (server={server}); "
         "the session is blocked until someone presses Esc in the pane",
@@ -1011,9 +1159,27 @@ def notify_done(result: dict, pane: str, inject: bool = True) -> None:
         log(f"  WARNING: notify event failed: {traceback.format_exc()}")
     if inject:
         try:
-            sc.inject(pane, f"[{line}]", label="mcp-done", slash_command=False, escape=False)
+            _inject_follow_up(pane, f"[{line}]")
         except Exception:
             log(f"  WARNING: notify inject failed: {traceback.format_exc()}")
+
+
+def _inject_follow_up(pane: str, message: str) -> None:
+    """Queue the one-line completion message onto a verified, empty prompt."""
+    for attempt in (1, 2):
+        if not settle_at_prompt(pane):
+            log("  [mcp-done] main prompt not verified; not typing into the pane")
+            return
+        clear_own_residue(pane)
+        rc = sc.inject(pane, message, label="mcp-done", slash_command=False, escape=False)
+        if rc in (0, None):
+            return
+        # Refused or unverified: leave nothing of ours on the line.
+        if settle_at_prompt(pane):
+            clear_own_residue(pane)
+        if rc == 3:       # Enter was pressed; a retry could deliver it twice
+            return
+        log(f"  [mcp-done] attempt {attempt} failed (rc={rc})")
 
 
 def do_run(args) -> dict:
@@ -1057,8 +1223,9 @@ def main():
     p_run.add_argument("--pane", default=None, help="Target tmux pane (default: auto-detect)")
     p_run.add_argument("--menu-timeout", type=float, default=15.0,
                         help="Max seconds to wait for each menu screen to render (default: 15)")
-    p_run.add_argument("--result-timeout", type=float, default=20.0,
-                        help="Max seconds to wait for the Reconnected/Failed result line (default: 20)")
+    p_run.add_argument("--result-timeout", type=float, default=default_result_timeout(),
+                        help="Max seconds to wait for the reconnect outcome (default: the MCP "
+                             "connect timeout ($MCP_TIMEOUT, else 30s; at least 35s) plus 15s)")
     p_run.add_argument("--no-verify", dest="verify", action="store_false",
                         help="Skip the secondary `claude mcp list` check")
     p_run.add_argument("--foreground", action="store_true",

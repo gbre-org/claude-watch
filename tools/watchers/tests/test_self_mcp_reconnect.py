@@ -283,7 +283,9 @@ class DoReconnectNonCancellingTest(unittest.TestCase):
 
         def fake_run(cmd, timeout=10):
             if cmd[:2] == ["tmux", "capture-pane"]:
-                return capture_queue.pop(0), 0
+                # the last frame (bare prompt) stays on screen
+                return (capture_queue.pop(0) if len(capture_queue) > 1
+                        else capture_queue[0]), 0
             # tmux send-keys (navigation) and any other shell-out: no-op ok.
             return "", 0
 
@@ -410,7 +412,7 @@ class FakeMcpPane:
         elif self.screen == "detail":
             lines = self._detail_lines()
         else:
-            return self.result
+            return self.result + "\u276f \n"
         return "\n".join(lines if full else lines[-self.HEIGHT:]) + "\n"
 
     def run(self, cmd, timeout=10):
@@ -550,7 +552,9 @@ class WrongRowRegressionTest(unittest.TestCase):
 
     def test_notify_done_emits_event_and_injects(self):
         mod = self.mod
-        mod.sc.inject = mock.MagicMock()
+        mod.sc.inject = mock.MagicMock(return_value=0)
+        mod.sc.run = mock.MagicMock(return_value=("\u276f \n", 0))
+        mod.time.sleep = lambda *_a, **_k: None
         mod.emit_event = mock.MagicMock()
         mod.notify_done({"ok": False, "server": "x", "code": 4, "reason": "boom"}, "p:0.0")
         msg = mod.emit_event.call_args[0][0]
@@ -623,7 +627,7 @@ class PanelPane:
                 return self._top(), 0
             if self.screen == "detail":
                 return self.detail, 0
-            return self.result or "\u276f \n", 0
+            return self.result + "\u276f \n", 0
         if cmd[:2] == ["tmux", "send-keys"]:
             key = cmd[-1]
             self.keys.append(key)
@@ -1001,7 +1005,7 @@ class LivePane:
                 return self._top(), 0
             if self.screen == "detail":
                 return self._detail(), 0
-            return self.result or "\u276f \n", 0
+            return self.result + "\u276f \n", 0
         if cmd[:2] == ["tmux", "send-keys"]:
             key = cmd[-1]
             self.keys.append(key)
@@ -1113,6 +1117,134 @@ class LiveStateDecidesTest(unittest.TestCase):
         args = mock.MagicMock(pane=None, server=self.NAME, menu_timeout=1, result_timeout=1,
                               verify=True, notify=False)
         self.assertNotIn("discrepancy", mod.do_run(args))
+
+
+class ScriptedPane:
+    """Time-driven fake pane for the slow-reconnect and late-redraw cases.
+
+    Uses a fake clock (the module's `time` is patched), so "25 seconds" costs
+    nothing. After Reconnect the screen is the bare prompt until `result_at`
+    seconds, when the failure dialog is drawn. `redraw_after_looks` instead
+    redraws the dialog once the tool has already looked at a clean prompt that
+    many times."""
+
+    BARE = "\u2500\u2500\u2500\u2500\n\u276f \n\u2500\u2500\u2500\u2500\n  ? for shortcuts\n"
+    DIALOG = ("  Personal-mbp MCP Server\n\n  Status: \u2718 failed\n"
+              "  \u2718 Couldn't reconnect to personal-mbp\n\n"
+              "  \u276f Reconnect\n    Disable in this project\n    Back\n\n"
+              "  Enter to select \xb7 Esc to go back\n")
+
+    def __init__(self, result_at=None, redraw_after_looks=None, line=""):
+        self.now = 1000.0
+        self.result_at = None if result_at is None else self.now + result_at
+        self.redraw_after_looks = redraw_after_looks
+        self.line = line
+        self.dialog = False
+        self.keys = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.now += secs
+
+    def capture(self):
+        if self.result_at is not None and self.now >= self.result_at:
+            self.dialog, self.result_at = True, None
+        if not self.dialog and self.redraw_after_looks is not None:
+            if self.redraw_after_looks == 0:
+                self.dialog, self.redraw_after_looks = True, None
+            else:
+                self.redraw_after_looks -= 1
+        if self.dialog:
+            return self.DIALOG
+        return self.BARE.replace("\u276f \n", f"\u276f {self.line}\n")
+
+    def run(self, cmd, timeout=10):
+        if cmd[:2] == ["tmux", "capture-pane"]:
+            return self.capture(), 0
+        if cmd[:2] == ["tmux", "send-keys"]:
+            self.keys.append(cmd[-1])
+            if cmd[-1] == "Escape":
+                self.dialog = False
+            elif cmd[-1] == "C-u":
+                self.line = ""
+        return "", 0
+
+
+def _wire(mod, pane):
+    mod.sc.run = mock.MagicMock(side_effect=pane.run)
+    mod.sc.capture_pane_text = mock.MagicMock(return_value="<mocked>")
+    mod.sc.ensure_main_loop_focus = mock.MagicMock(return_value=True)
+    mod.time = mock.MagicMock(time=pane.time, sleep=pane.sleep)
+    mod.emit_event = mock.MagicMock()
+
+
+class SlowReconnectAndLateRedrawTest(unittest.TestCase):
+    """A reconnect outlives the old 20s wait (MCP connect timeout is 30s), and
+    a dialog redrawn after the menu looked closed must still be closed."""
+
+    def setUp(self):
+        self.mod = _import_self_mcp_reconnect()
+
+    def _default_result_timeout(self):
+        seen = {}
+        mod = self.mod
+
+        def fake_do_run(args):
+            seen["t"] = args.result_timeout
+            return {"ok": True, "code": 0, "server": "x"}
+
+        with mock.patch.object(mod, "do_run", fake_do_run), \
+                mock.patch.object(sys, "argv", ["x", "run", "--foreground", "--json"]), \
+                mock.patch("builtins.print"), self.assertRaises(SystemExit):
+            mod.main()
+        return seen["t"]
+
+    def test_result_arriving_after_25s_is_read_not_ambiguous(self):
+        pane = ScriptedPane(result_at=25.0)
+        timeout = self._default_result_timeout()
+        _wire(self.mod, pane)
+        text = self.mod._poll_until(
+            "p:0.0", lambda t: bool(self.mod.parse_failure_dialog(t)), timeout=timeout)
+        self.assertIsNotNone(self.mod.parse_failure_dialog(text),
+                             f"gave up after {timeout}s, before the reconnect finished")
+
+    def test_default_result_timeout_tracks_mcp_timeout(self):
+        with mock.patch.dict(os.environ, {"MCP_TIMEOUT": "90000"}):
+            self.mod = _import_self_mcp_reconnect()
+            self.assertGreater(self._default_result_timeout(), 90.0)
+
+    def test_late_redraw_after_prompt_looked_clean_is_closed(self):
+        pane = ScriptedPane(redraw_after_looks=1)
+        _wire(self.mod, pane)
+        self.assertTrue(self.mod._ensure_menu_closed("p:0.0", "personal-mbp"))
+        self.assertIn("Escape", pane.keys)
+        self.assertFalse(pane.dialog)
+        self.assertIsNone(pane.redraw_after_looks, "redraw never happened")
+
+    def test_unreadable_screen_is_not_reported_closed(self):
+        pane = ScriptedPane()
+        pane.BARE = "half painted\n"
+        _wire(self.mod, pane)
+        self.assertFalse(self.mod._ensure_menu_closed("p:0.0", "personal-mbp"))
+        self.assertNotIn("Escape", pane.keys)
+
+    def test_own_residue_is_cleared_before_follow_up(self):
+        pane = ScriptedPane(line="[self-mcp-reconnect FAILED server=x")
+        _wire(self.mod, pane)
+        sent = []
+        self.mod.sc.inject = mock.MagicMock(
+            side_effect=lambda *_a, **_k: sent.append(pane.line) or 0)
+        self.mod.notify_done({"ok": False, "server": "x", "code": 6}, "p:0.0")
+        self.assertEqual(sent, [""])
+
+    def test_human_text_is_not_cleared(self):
+        pane = ScriptedPane(line="half a thought")
+        _wire(self.mod, pane)
+        self.assertFalse(self.mod.clear_own_residue("p:0.0"))
+        self.assertEqual(pane.line, "half a thought")
+        self.assertNotIn("C-u", pane.keys)
 
 
 if __name__ == "__main__":
