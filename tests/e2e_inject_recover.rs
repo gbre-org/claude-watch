@@ -2,9 +2,11 @@
 //! or by residue on the input line must recover and deliver, not refuse.
 //!
 //! A real tmux pane runs a small fake TUI (input box, optional `/mcp` detail
-//! dialog) and the built binary is run against it.
+//! dialog) and the built binary is run against it. Each fixture has its OWN
+//! tmux server (private `TMUX_TMPDIR`, `$TMUX` unset), so neither the test nor
+//! the binary can see, type into or kill a pane of the session running it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -59,6 +61,18 @@ while True:
     draw()
 "#;
 
+/// A command that can only reach the tmux server under `dir`. The inherited
+/// pane variables are removed so nothing can name the caller's own pane.
+fn isolated(program: &str, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("TMUX_TMPDIR", dir)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env_remove("CLAUDE_WATCH_PANE")
+        .env_remove("CW_WATCHER_HEALTH_PANE");
+    cmd
+}
+
 struct Fixture {
     session: String,
     dir: PathBuf,
@@ -66,9 +80,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .args(["kill-session", "-t", &self.session])
-            .output();
+        let _ = isolated("tmux", &self.dir).args(["kill-server"]).output();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -93,8 +105,19 @@ impl Fixture {
             line,
             if menu { 1 } else { 0 }
         );
-        let ok = Command::new("tmux")
-            .args(["new-session", "-d", "-s", &session, "-x", "100", "-y", "30"])
+        let ok = isolated("tmux", &dir)
+            .args([
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                &session,
+                "-x",
+                "100",
+                "-y",
+                "30",
+            ])
             .arg(shell)
             .status()
             .map(|s| s.success())
@@ -112,7 +135,7 @@ impl Fixture {
     }
 
     fn screen(&self) -> String {
-        let out = Command::new("tmux")
+        let out = isolated("tmux", &self.dir)
             .args(["capture-pane", "-p", "-t", &format!("{}:0.0", self.session)])
             .output()
             .unwrap();
@@ -120,7 +143,17 @@ impl Fixture {
     }
 
     fn inject(&self, text: &str, input_idle_secs: &str) -> i32 {
-        Command::new(env!("CARGO_BIN_EXE_claude-watch"))
+        // Guard: the binary must only ever see this fixture's private server.
+        let sessions = isolated("tmux", &self.dir)
+            .args(["list-sessions", "-F", "#S"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&sessions.stdout).trim(),
+            self.session,
+            "tmux is not isolated; refusing to run inject"
+        );
+        isolated(env!("CARGO_BIN_EXE_claude-watch"), &self.dir)
             .args([
                 "inject",
                 "--pane",
