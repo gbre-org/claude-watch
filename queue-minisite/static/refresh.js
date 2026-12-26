@@ -1678,7 +1678,9 @@
     try {
       const headers = {};
       if (lastEtag) headers['If-None-Match'] = lastEtag;
-      const r = await fetch('/api/queue', { cache: 'no-store', headers });
+      // 'manual' so an expired sign-in is visible at all -- see auth.js.
+      const r = await fetch('/api/queue', { cache: 'no-store', redirect: 'manual', headers });
+      if (window.__qsiteAuth && window.__qsiteAuth.check(r)) { failures += 1; return; }
       if (r.status === 304) { failures = 0; return; }
       if (!r.ok) { failures += 1; return; }
       const j = await r.json();
