@@ -179,6 +179,12 @@
     <span class="stale-build-text">This page is running an older build than the server.</span>
     <button type="button" id="stale-build-reload" class="stale-build-btn">Reload</button>
   </div>
+  {#- Shown only when the sign-in has expired and reloading was already tried
+      recently (static/auth.js). -#}
+  <div id="auth-expired" class="stale-build auth-expired" role="alert" hidden>
+    <span>Signed out: this page is no longer updating.</span>
+    <button type="button" id="auth-expired-reload" class="stale-build-btn">Sign in again</button>
+  </div>
   <header class="topbar">
     <div class="title">
       {#- HEADER COLLAPSE (botchat #1762): a caret button that folds the header
@@ -1571,6 +1577,7 @@
   <script src="{{ url_for('static', filename='ansi.js') }}" defer></script>
   <script src="{{ url_for('static', filename='local-time.js') }}" defer></script>
   <script src="{{ url_for('static', filename='rel-age.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='auth.js') }}" defer></script>
   <script src="{{ url_for('static', filename='refresh.js') }}" defer></script>
   <script src="{{ url_for('static', filename='action.js') }}" defer></script>
   <script src="{{ url_for('static', filename='depend.js') }}" defer></script>

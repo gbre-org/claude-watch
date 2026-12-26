@@ -586,6 +586,18 @@ row carries an `http(s)` URL. It never counts toward the orphan tally.
   subagent panes, indented, and given a stream slot in the *nested* tier (after
   every top-level pane). With no pane for the parent it stays top-level.
 
+## Expired sign-in
+
+Behind a sign-in proxy, an expired session turns every request into a 302 to a
+sign-in page on another origin. A followed redirect fails CORS and looks like
+being offline, so the `/api/queue` poll asks with `redirect: 'manual'` and
+`static/auth.js` treats an `opaqueredirect`, a 401/403 or an HTML 200 as signed
+out. The page then reloads so the sign-in flow runs, at most once per 5 minutes
+per tab (`sessionStorage`); inside that window it shows a **Sign in again**
+notice instead. Network errors and 5xx never reload. Unlike the stale-build
+banner this one does reload by itself: a signed-out page has nothing left to
+preserve.
+
 ## Verbose mode (`v`) — stop eliding
 
 A pane's whole value is density, so the default renderer shows **one line per

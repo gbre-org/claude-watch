@@ -2466,6 +2466,8 @@ html.density-compact .subagent-node .subagent-age { font-size: 0.68rem; }
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
 }
 .stale-build[hidden] { display: none; }
+/* Top edge (the stale-build banner owns the bottom), above every overlay. */
+.auth-expired { top: calc(10px + env(safe-area-inset-top)); bottom: auto; z-index: 1000; }
 .stale-build-text {
   min-width: 0;
   overflow: hidden;
