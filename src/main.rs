@@ -636,6 +636,27 @@ enum WorkloadAction {
     /// the queue dashboard can render. Hidden from `--help`.
     #[command(hide = true, name = "stamp")]
     Stamp,
+    /// Wait on purpose, inside a workload, without looking hung
+    ///
+    /// Prints what it is waiting for every 5 minutes (which keeps the
+    /// workload's progress heartbeat fresh), then runs the command after
+    /// `--`, if any. `workload run` refuses a bare `sleep` over 900s.
+    ///
+    ///   workload run fetch -- workload sleep --for 3h --reason 'quota reset' -- ./fetch
+    Sleep {
+        /// How long to wait (e.g. 45m, 3h); max 24h
+        #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
+        for_: Option<String>,
+        /// When to wake: RFC 3339 or local HH:MM
+        #[arg(long, value_name = "TIME", required_unless_present = "for_")]
+        until: Option<String>,
+        /// What is being waited for
+        #[arg(long)]
+        reason: String,
+        /// Command to run after the wait (after --)
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1908,6 +1929,12 @@ fn run_workload(action: WorkloadAction) -> i32 {
         } => workload::cmd_log(&label, lines, follow),
         WorkloadAction::Kill { label, grace } => workload::cmd_kill(&label, grace),
         WorkloadAction::Stamp => workload::cmd_stamp(),
+        WorkloadAction::Sleep {
+            for_,
+            until,
+            reason,
+            cmd,
+        } => workload::cmd_sleep(for_.as_deref(), until.as_deref(), &reason, &cmd),
         WorkloadAction::EmitDone {
             label,
             exit_code,

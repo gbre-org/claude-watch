@@ -464,6 +464,20 @@ Workload panes are TTYs, so a pager-invoking command (`git log`, `git diff`,
 command's environment, but only for variables that are unset: a value you set
 yourself (even an empty one) always wins.
 
+### Declared waits
+
+A workload that is silent for 15 minutes looks hung and trips
+`WorkQueueStuckSoft`. To wait on purpose (a quota reset, a release time):
+
+```
+workload run fetch -- workload sleep --for 3h --reason 'quota reset' -- ./fetch
+workload run fetch -- workload sleep --until 00:05 --reason 'quota reset' -- ./fetch
+```
+
+`workload sleep` prints what it is waiting for every 5 minutes, then execs the
+command after `--`. Waits are capped at 24h. `workload run` refuses a bare
+`sleep` longer than 900s (also as a statement of a `sh -c` script) with exit 5.
+
 ### Workload pane housekeeping
 
 Finished `claude-watch workload run` panes stay in the `tasks` tmux session

@@ -235,7 +235,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "Work-queue item q-4 appears stuck"
-              description: "Running queue item q-4 (early) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins."
+              description: "Running queue item q-4 (early) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins. ACTIONABLE: act now (kill the sleeper or fix the hang). Intentional waits must use `workload sleep`, never a bare sleep."
 
   - interval: 1m
     name: "a fresh progress heartbeat keeps WorkQueueStuckSoft silent"
@@ -290,7 +290,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "Work-queue item q-7 appears stuck"
-              description: "Running queue item q-7 (dead agent) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins."
+              description: "Running queue item q-7 (dead agent) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins. ACTIONABLE: act now (kill the sleeper or fix the hang). Intentional waits must use `workload sleep`, never a bare sleep."
 
   - interval: 1m
     # Neither a progress series nor a transcript series exists (never
@@ -312,7 +312,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "Work-queue item q-8 appears stuck"
-              description: "Running queue item q-8 (ghost) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins."
+              description: "Running queue item q-8 (ghost) has been running >15m with no fresh progress signal. Healthy long-running workloads (fresh progress heartbeat) and healthy long-running agents (fresh JSONL transcript) are excluded via the `unless on(id)` joins. ACTIONABLE: act now (kill the sleeper or fix the hang). Intentional waits must use `workload sleep`, never a bare sleep."
 
   - interval: 1m
     # A fresh workload heartbeat must keep excluding the item even when a
