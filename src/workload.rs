@@ -2040,6 +2040,143 @@ fn build_wrapper_script(
     )
 }
 
+/// Exit code for "this command is a long silent sleep".
+pub const SILENT_SLEEP_EXIT: i32 = 5;
+
+/// Longest bare `sleep` `workload run` accepts. Matches the 900s floor of the
+/// `WorkQueueStuckSoft` alert: anything longer and silent trips it.
+pub const BARE_SLEEP_MAX_SECS: u64 = 900;
+
+/// Longest wait `workload sleep` accepts.
+pub const DECLARED_SLEEP_MAX_SECS: u64 = 24 * 3600;
+
+/// How often `workload sleep` prints. Output growth is what re-touches the
+/// runtime heartbeat, so this must stay well under [`BARE_SLEEP_MAX_SECS`].
+const DECLARED_SLEEP_PAT_SECS: u64 = 300;
+
+/// Seconds `sleep`'s arguments add up to (GNU syntax: `90`, `1.5h`, `1h 30m`,
+/// `infinity`). `None` when any of them is not a literal duration.
+fn literal_sleep_secs(args: &[&str]) -> Option<f64> {
+    args.iter().try_fold(0.0, |total, a| {
+        if *a == "infinity" || *a == "inf" {
+            return Some(f64::INFINITY);
+        }
+        let (num, mult) = match a.chars().last()? {
+            's' => (&a[..a.len() - 1], 1.0),
+            'm' => (&a[..a.len() - 1], 60.0),
+            'h' => (&a[..a.len() - 1], 3600.0),
+            'd' => (&a[..a.len() - 1], 86_400.0),
+            _ => (*a, 1.0),
+        };
+        num.parse::<f64>().ok().map(|n| total + n * mult)
+    })
+}
+
+/// Pure: the longest literal `sleep` in a workload command, either the command
+/// itself or a statement of a `sh -c` script. Not a shell parser: it catches
+/// the plain spellings, not loops or computed durations.
+fn bare_sleep_secs(cmd: &[String]) -> Option<f64> {
+    fn statement(words: &[&str]) -> Option<f64> {
+        let (first, rest) = words.split_first()?;
+        if Path::new(first).file_name()? != "sleep" {
+            return None;
+        }
+        literal_sleep_secs(rest)
+    }
+    let words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let shell = Path::new(words.first()?).file_name()?.to_str()?;
+    if !matches!(shell, "sh" | "bash" | "zsh" | "dash") {
+        return statement(&words);
+    }
+    let flag = words
+        .iter()
+        .position(|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c'))?;
+    words
+        .get(flag + 1)?
+        .split([';', '&', '|', '\n', '(', ')'])
+        .filter_map(|s| statement(&s.split_whitespace().collect::<Vec<_>>()))
+        .reduce(f64::max)
+}
+
+/// Unix time `workload sleep` should wake at. `until` takes RFC 3339,
+/// `YYYY-MM-DD HH:MM` or `HH:MM` (local; the next occurrence).
+fn sleep_deadline(
+    for_: Option<&str>,
+    until: Option<&str>,
+    now: chrono::DateTime<chrono::Local>,
+) -> Result<i64, String> {
+    use chrono::{DateTime, NaiveDateTime, NaiveTime};
+    let local = |n: NaiveDateTime| n.and_local_timezone(chrono::Local).earliest();
+    let deadline = match (for_, until) {
+        (Some(d), None) => now.timestamp().saturating_add(parse_age_secs(d)? as i64),
+        (None, Some(u)) => {
+            let at = DateTime::parse_from_rfc3339(u)
+                .map(|t| t.timestamp())
+                .ok()
+                .or_else(|| {
+                    let n = NaiveDateTime::parse_from_str(u, "%Y-%m-%d %H:%M").ok()?;
+                    local(n).map(|t| t.timestamp())
+                })
+                .or_else(|| {
+                    let t = NaiveTime::parse_from_str(u, "%H:%M").ok()?;
+                    let mut n = now.date_naive().and_time(t);
+                    if n <= now.naive_local() {
+                        n += chrono::Duration::days(1);
+                    }
+                    local(n).map(|t| t.timestamp())
+                });
+            at.ok_or_else(|| format!("invalid --until '{u}' (RFC 3339 or HH:MM)"))?
+        }
+        _ => return Err("give exactly one of --for or --until".to_string()),
+    };
+    if deadline - now.timestamp() > DECLARED_SLEEP_MAX_SECS as i64 {
+        return Err("refusing to wait more than 24h; use cron instead".to_string());
+    }
+    Ok(deadline)
+}
+
+/// CLI: `workload sleep (--for DUR | --until T) --reason TEXT [-- CMD...]`
+///
+/// A DECLARED wait: prints what it is waiting for every few minutes, which
+/// keeps the workload's progress heartbeat fresh, then execs `CMD` if given.
+pub fn cmd_sleep(for_: Option<&str>, until: Option<&str>, reason: &str, then: &[String]) -> i32 {
+    let deadline = match sleep_deadline(for_, until, chrono::Local::now()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("workload sleep: {e}");
+            return 2;
+        }
+    };
+    if reason.trim().is_empty() {
+        eprintln!("workload sleep: --reason must not be empty");
+        return 2;
+    }
+    let wake = chrono::DateTime::from_timestamp(deadline, 0)
+        .map(|t| t.with_timezone(&chrono::Local).to_rfc3339())
+        .unwrap_or_default();
+    loop {
+        let left = deadline - chrono::Local::now().timestamp();
+        if left <= 0 {
+            break;
+        }
+        println!(
+            "workload sleep: waiting ({reason}) until {wake}, {}m left",
+            (left + 59) / 60
+        );
+        std::thread::sleep(Duration::from_secs(
+            (left as u64).min(DECLARED_SLEEP_PAT_SECS),
+        ));
+    }
+    println!("workload sleep: wait over ({reason})");
+    let Some((program, args)) = then.split_first() else {
+        return 0;
+    };
+    use std::os::unix::process::CommandExt;
+    let err = Command::new(program).args(args).exec();
+    eprintln!("workload sleep: cannot exec {program}: {err}");
+    127
+}
+
 /// CLI: `workload run <label> [--queue-id q-X] -- <command...>`
 ///
 /// **Every workload is a queue item. There is no opt-out.** When
@@ -2113,6 +2250,18 @@ pub fn cmd_run(label: &str, cmd_args: &[String], queue_id: Option<&str>) -> i32 
     if cmd_args.is_empty() {
         eprintln!("No command specified");
         return 1;
+    }
+
+    // Before anything is torn down: a refused command must not cost the
+    // previous run of this label.
+    if bare_sleep_secs(cmd_args).is_some_and(|s| s > BARE_SLEEP_MAX_SECS as f64) {
+        eprintln!(
+            "Refusing to start workload '{label}': a silent sleep over {BARE_SLEEP_MAX_SECS}s \
+             looks exactly like a hang and trips the stuck-work alert.\n\
+             Declare the wait instead:\n  \
+             workload run {label} -- workload sleep --for 3h --reason '<why>' [-- CMD...]"
+        );
+        return SILENT_SLEEP_EXIT;
     }
 
     // PRE-FLIGHT the queue layer. Queue binding is mandatory, so a
@@ -3699,6 +3848,43 @@ fn transition_queue_item_for_workload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_sleep_is_detected_in_plain_and_shell_spellings() {
+        let secs =
+            |c: &[&str]| bare_sleep_secs(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(secs(&["sleep", "10800"]), Some(10800.0));
+        assert_eq!(secs(&["/bin/sleep", "1h", "30m"]), Some(5400.0));
+        assert_eq!(secs(&["sleep", "infinity"]), Some(f64::INFINITY));
+        assert_eq!(secs(&["bash", "-c", "sleep 3h && fetch"]), Some(10800.0));
+        assert_eq!(secs(&["zsh", "-lc", "sleep 5; sleep 2h"]), Some(7200.0));
+        assert_eq!(secs(&["sleep", "$N"]), None);
+        assert_eq!(secs(&["rsync", "sleep", "9999"]), None);
+        assert_eq!(secs(&["bash", "-c", "echo sleep 9999"]), None);
+    }
+
+    #[test]
+    fn long_bare_sleep_is_refused() {
+        let cmd = ["sleep".to_string(), "3600".to_string()];
+        assert_eq!(cmd_run("silent", &cmd, None), SILENT_SLEEP_EXIT);
+    }
+
+    #[test]
+    fn declared_sleep_deadline() {
+        let now = chrono::Local::now();
+        let t = now.timestamp();
+        assert_eq!(sleep_deadline(Some("2h"), None, now), Ok(t + 7200));
+        let rfc = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert_eq!(sleep_deadline(None, Some(&rfc), now), Ok(t + 3600));
+        let hm = (now + chrono::Duration::hours(2))
+            .format("%H:%M")
+            .to_string();
+        let got = sleep_deadline(None, Some(&hm), now).unwrap() - t;
+        assert!((3540..=10_860).contains(&got), "{got}");
+        assert!(sleep_deadline(Some("2d"), None, now).is_err());
+        assert!(sleep_deadline(None, None, now).is_err());
+        assert!(sleep_deadline(None, Some("later"), now).is_err());
+    }
 
     // Serializes tests that mutate process-global env vars (CLAUDE_EVENT_QUEUE,
     // SESSION_TASK_CLI, WORKLOAD_QUEUE_TRANSITION). Without it, parallel test
